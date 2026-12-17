@@ -141,8 +141,30 @@ pub struct ExportResult {
 }
 
 /// Root of PanoCraft's working files (`%LOCALAPPDATA%\PanoCraft\work` on Windows).
+///
+/// Hugin's tools are not reliable with non-ASCII paths on Windows, so when the
+/// user profile path contains accents (C:\Users\Élodie\…) an ASCII location
+/// is used instead (`C:\Users\Public\PanoCraft\work`).
 pub fn work_root() -> PathBuf {
-    dirs::cache_dir().or_else(dirs::data_local_dir).unwrap_or_else(std::env::temp_dir).join("PanoCraft").join("work")
+    if let Some(p) = std::env::var_os("PANOCRAFT_WORK") {
+        return PathBuf::from(p);
+    }
+    let preferred = dirs::cache_dir().or_else(dirs::data_local_dir).unwrap_or_else(std::env::temp_dir).join("PanoCraft").join("work");
+    if preferred.to_string_lossy().is_ascii() {
+        return preferred;
+    }
+    let mut fallbacks: Vec<PathBuf> = Vec::new();
+    if let Some(p) = std::env::var_os("PUBLIC") {
+        fallbacks.push(PathBuf::from(p).join("PanoCraft").join("work"));
+    }
+    if let Some(d) = std::env::var_os("SystemDrive") {
+        fallbacks.push(PathBuf::from(format!("{}\\", d.to_string_lossy())).join("PanoCraftWork"));
+    }
+    fallbacks.push(std::env::temp_dir().join("PanoCraft").join("work"));
+    fallbacks
+        .into_iter()
+        .find(|p| p.to_string_lossy().is_ascii() && std::fs::create_dir_all(p).is_ok())
+        .unwrap_or(preferred)
 }
 
 /// Removes working folders older than `days`.

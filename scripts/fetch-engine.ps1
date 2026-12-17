@@ -1,0 +1,131 @@
+<#
+.SYNOPSIS
+  Downloads and assembles PanoCraft's Windows engine into ./engine:
+
+    engine/hugin/bin        Hugin command line tools + enblend/verdandi (from the official MSI)
+    engine/hugin/share      Hugin data (Celeste sky model)
+    engine/ffmpeg/bin       ffmpeg.exe (LGPL build)
+    engine/onnxruntime      onnxruntime.dll (DirectML build) + DirectML.dll
+    engine/LICENSES         licences of everything above
+
+.EXAMPLE
+  pwsh scripts/fetch-engine.ps1
+  pwsh scripts/fetch-engine.ps1 -HuginVersion 2025.0.1 -Force
+#>
+param(
+  [string]$HuginVersion = "2025.0.1",
+  [string]$FfmpegRelease = "n7.1",
+  [string]$OnnxRuntimeVersion = "1.24.4",
+  [string]$DirectMLVersion = "1.15.4",
+  [switch]$Force
+)
+
+$ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"   # Invoke-WebRequest is 10x faster without it
+
+$root = Split-Path -Parent $PSScriptRoot
+$engine = Join-Path $root "engine"
+$cache = Join-Path $root "target\engine-cache"
+New-Item -ItemType Directory -Force -Path $cache | Out-Null
+
+if ((Test-Path $engine) -and -not $Force) {
+  Write-Host "engine/ existe déjà (utilisez -Force pour le reconstruire)."
+  exit 0
+}
+if (Test-Path $engine) { Remove-Item -Recurse -Force $engine }
+New-Item -ItemType Directory -Force -Path "$engine\hugin\bin", "$engine\hugin\share\hugin", "$engine\ffmpeg\bin", "$engine\onnxruntime", "$engine\LICENSES" | Out-Null
+
+function Get-File([string]$Url, [string]$Name) {
+  $dst = Join-Path $cache $Name
+  if (-not (Test-Path $dst)) {
+    Write-Host "Téléchargement de $Url"
+    for ($i = 1; $i -le 4; $i++) {
+      try {
+        Invoke-WebRequest -Uri $Url -OutFile "$dst.part" -UserAgent "PanoCraft-build" -MaximumRedirection 10
+        Move-Item -Force "$dst.part" $dst
+        break
+      } catch {
+        if ($i -eq 4) { throw }
+        Write-Host "  nouvel essai ($i)…"
+        Start-Sleep -Seconds (2 * $i)
+      }
+    }
+  }
+  return $dst
+}
+
+# ---------------------------------------------------------------------------
+# Hugin (+ enblend, verdandi) from the official MSI, via an administrative install
+$major = ($HuginVersion -split '\.')[0..1] -join '.'
+$msi = Get-File "https://downloads.sourceforge.net/project/hugin/hugin/hugin-$major/Hugin-$HuginVersion-win64.msi" "Hugin-$HuginVersion-win64.msi"
+$extract = Join-Path $cache "hugin-$HuginVersion"
+if (-not (Test-Path $extract)) {
+  Write-Host "Extraction du MSI de Hugin…"
+  $p = Start-Process msiexec.exe -ArgumentList @("/a", "`"$msi`"", "/qn", "TARGETDIR=`"$extract`"") -Wait -PassThru
+  if ($p.ExitCode -ne 0) { throw "msiexec a échoué ($($p.ExitCode))" }
+}
+$cpfind = Get-ChildItem -Path $extract -Recurse -Filter cpfind.exe | Select-Object -First 1
+if (-not $cpfind) { throw "cpfind.exe introuvable dans le MSI de Hugin" }
+$hbin = $cpfind.DirectoryName
+$tools = "pto_gen", "cpfind", "cpclean", "linefind", "autooptimiser", "pano_modify", "nona", "enblend", "enfuse", "verdandi", "checkpto", "pto_var", "pto_lensstack", "align_image_stack", "celeste_standalone"
+foreach ($t in $tools) {
+  $f = Join-Path $hbin "$t.exe"
+  if (Test-Path $f) { Copy-Item $f "$engine\hugin\bin\" } elseif ($t -in "pto_gen", "cpfind", "cpclean", "linefind", "autooptimiser", "pano_modify", "nona", "enblend", "verdandi") { throw "$t.exe manquant" }
+}
+# every DLL next to the tools (Hugin's own libraries, vigra, exiv2, OpenEXR, the VC runtime…),
+# except the GUI toolkit which the command line tools do not use
+Get-ChildItem -Path $hbin -Filter *.dll | Where-Object { $_.Name -notmatch '^wx' } | Copy-Item -Destination "$engine\hugin\bin\"
+# VC++ runtime files the MSI may keep elsewhere (merge modules)
+Get-ChildItem -Path $extract -Recurse -Include vcruntime140*.dll, msvcp140*.dll, vcomp140.dll, concrt140.dll -ErrorAction SilentlyContinue |
+  Where-Object { -not (Test-Path (Join-Path "$engine\hugin\bin" $_.Name)) } | Copy-Item -Destination "$engine\hugin\bin\"
+$hdata = Get-ChildItem -Path $extract -Recurse -Filter celeste.model | Select-Object -First 1
+if ($hdata) {
+  Copy-Item -Recurse $hdata.DirectoryName "$engine\hugin\share\hugin\data"
+}
+New-Item -ItemType Directory -Force -Path "$engine\LICENSES\hugin" | Out-Null
+Get-ChildItem -Path $extract -Recurse -Include COPYING*, LICENSE*, AUTHORS* -ErrorAction SilentlyContinue | Select-Object -First 12 |
+  ForEach-Object { Copy-Item $_.FullName "$engine\LICENSES\hugin\$($_.Directory.Name)-$($_.Name).txt" -ErrorAction SilentlyContinue }
+Set-Content -Path "$engine\LICENSES\hugin\SOURCE.txt" -Value "Hugin $HuginVersion (GPL-2.0-or-later) and enblend/enfuse (GPL-2.0-or-later).`r`nSource code: https://sourceforge.net/projects/hugin/files/hugin/hugin-$major/ and https://sourceforge.net/projects/enblend/"
+
+# ---------------------------------------------------------------------------
+# ffmpeg (LGPL, static) from BtbN's builds
+$ffName = "ffmpeg-$FfmpegRelease-latest-win64-lgpl-$($FfmpegRelease.TrimStart('n')).zip"
+$ffZip = Get-File "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$ffName" $ffName
+$ffDir = Join-Path $cache "ffmpeg"
+if (Test-Path $ffDir) { Remove-Item -Recurse -Force $ffDir }
+Expand-Archive -Path $ffZip -DestinationPath $ffDir
+$ffexe = Get-ChildItem -Path $ffDir -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+Copy-Item $ffexe.FullName "$engine\ffmpeg\bin\"
+$ffl = Get-ChildItem -Path $ffDir -Recurse -Filter LICENSE.txt | Select-Object -First 1
+if ($ffl) { Copy-Item $ffl.FullName "$engine\LICENSES\ffmpeg-LICENSE.txt" }
+Set-Content -Path "$engine\LICENSES\ffmpeg-SOURCE.txt" -Value "FFmpeg ($FfmpegRelease, LGPL-2.1-or-later build by BtbN). Source: https://github.com/FFmpeg/FFmpeg and https://github.com/BtbN/FFmpeg-Builds"
+
+# ---------------------------------------------------------------------------
+# ONNX Runtime (DirectML) + DirectML, from NuGet
+function Expand-Nupkg([string]$Id, [string]$Version) {
+  $lower = $Id.ToLower()
+  $pkg = Get-File "https://api.nuget.org/v3-flatcontainer/$lower/$Version/$lower.$Version.nupkg" "$lower.$Version.zip"
+  $dir = Join-Path $cache "$lower.$Version"
+  if (-not (Test-Path $dir)) { Expand-Archive -Path $pkg -DestinationPath $dir }
+  return $dir
+}
+$ort = Expand-Nupkg "Microsoft.ML.OnnxRuntime.DirectML" $OnnxRuntimeVersion
+Copy-Item "$ort\runtimes\win-x64\native\onnxruntime.dll" "$engine\onnxruntime\"
+Get-ChildItem -Path $ort -Include LICENSE*, ThirdPartyNotices* -Recurse | Select-Object -First 2 | ForEach-Object { Copy-Item $_.FullName "$engine\LICENSES\onnxruntime-$($_.Name).txt" }
+$dml = Expand-Nupkg "Microsoft.AI.DirectML" $DirectMLVersion
+Copy-Item "$dml\bin\x64-win\DirectML.dll" "$engine\onnxruntime\"
+Get-ChildItem -Path $dml -Include LICENSE*, ThirdPartyNotices* -Recurse | Select-Object -First 2 | ForEach-Object { Copy-Item $_.FullName "$engine\LICENSES\directml-$($_.Name).txt" }
+
+Set-Content -Path "$engine\LICENSES\lama.txt" -Value "Edge completion model: LaMa (Resolution-robust Large Mask Inpainting), Apache-2.0, https://github.com/advimman/lama — ONNX export by Carve: https://huggingface.co/Carve/LaMa-ONNX (downloaded on first use)."
+
+# ---------------------------------------------------------------------------
+# smoke test: every tool must start
+foreach ($t in "cpfind", "nona", "enblend", "verdandi", "autooptimiser") {
+  $exe = Join-Path "$engine\hugin\bin" "$t.exe"
+  $out = & $exe --help 2>&1 | Out-String
+  if ($out -notmatch "(?i)usage|version|$t") { throw "$t.exe ne démarre pas :`n$out" }
+}
+& "$engine\ffmpeg\bin\ffmpeg.exe" -hide_banner -version | Select-Object -First 1
+
+$size = (Get-ChildItem -Recurse $engine | Measure-Object -Property Length -Sum).Sum / 1MB
+Write-Host ("Moteur prêt dans engine/ ({0:N0} Mo)" -f $size)

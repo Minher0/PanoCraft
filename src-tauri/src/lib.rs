@@ -297,6 +297,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            // previews live in the working folder, which may be outside the default asset scope
+            let _ = app.asset_protocol_scope().allow_directory(project::work_root(), true);
             let state: Shared = Arc::new(AppState { engine: Engine::discover(), project: Mutex::new(None), preview: Mutex::new(None), lama: Mutex::new(None), cancel: Arc::new(AtomicBool::new(false)) });
             app.manage(state);
             Ok(())

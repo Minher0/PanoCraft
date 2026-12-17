@@ -37,7 +37,10 @@ pub fn download_model(ctx: &JobCtx) -> Result<PathBuf> {
     std::fs::create_dir_all(dst.parent().unwrap())?;
     let tmp = dst.with_extension("part");
     ctx.report("download", "Téléchargement du modèle IA…", 0.0);
-    let resp = ureq::get(MODEL_URL).call().map_err(|e| anyhow!("téléchargement impossible : {e}"))?;
+    // system TLS stack (SChannel on Windows): no bundled crypto library
+    let tls = ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).build();
+    let agent: ureq::Agent = ureq::Agent::config_builder().tls_config(tls).build().into();
+    let resp = agent.get(MODEL_URL).call().map_err(|e| anyhow!("téléchargement impossible : {e}"))?;
     let mut reader = resp.into_body().into_reader();
     let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
     let mut hasher = Sha256::new();

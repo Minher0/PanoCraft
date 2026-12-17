@@ -62,11 +62,14 @@ impl Engine {
 
     pub fn from_dir(dir: &Path) -> Engine {
         let ort_name = if cfg!(windows) { "onnxruntime.dll" } else if cfg!(target_os = "macos") { "libonnxruntime.dylib" } else { "libonnxruntime.so" };
-        let ort = dir.join("onnxruntime").join(ort_name);
+        // installed app: next to the executable (so DirectML.dll is found by the
+        // standard DLL search); development: engine/onnxruntime
+        let candidates = [dir.parent().map(|p| p.join(ort_name)), Some(dir.join("onnxruntime").join(ort_name))];
+        let ort = candidates.into_iter().flatten().find(|p| p.is_file());
         Engine {
             hugin_bin: Some(dir.join("hugin").join("bin")),
             ffmpeg_bin: Some(dir.join("ffmpeg").join("bin")).filter(|p| p.is_dir()),
-            onnxruntime: ort.is_file().then_some(ort).or_else(|| std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from)),
+            onnxruntime: ort.or_else(|| std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from)),
         }
     }
 

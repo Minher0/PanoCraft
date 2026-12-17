@@ -1,1 +1,93 @@
 # PanoCraft
+
+**Assemblage de panoramas photo et vidéo pour Windows : une alternative moderne et gratuite à Microsoft ICE.**
+Le moteur d'assemblage est [Hugin](https://hugin.sourceforge.io/), piloté automatiquement.
+
+- **Glisser-déposer → panorama.** Photos (JPEG, PNG, TIFF) ou **une vidéo** (MP4, MOV…).
+- **Vidéo d'abord.** PanoCraft analyse le mouvement de la caméra, garde une image nette tous les ~40 % de champ et referme automatiquement les boucles 360°.
+- **360° et sphères.** Détection automatique du tour complet, fusion sans raccord gauche/droite, export équirectangulaire avec métadonnées *Photo Sphere* (GPano) reconnues par Google Photos et Facebook.
+- **Projections simples :** Auto, Plane, Cylindrique, Sphérique, Panini, Mercator, Petite planète. Il suffit de glisser l'image pour la réorienter.
+- **Recadrage automatique** (plus grand rectangle sans vide) ou cadre libre.
+- **Compléter les bords** façon ICE : IA **LaMa** sur GPU via DirectML, ou mode rapide. Les zénith et nadir des sphères sont traités à part.
+- **Export** JPEG, PNG, TIFF 16 bits, en pleine résolution ou réduit. Bouton « Projet Hugin… » pour les retouches expertes.
+
+## Utilisation
+
+1. Glissez des photos, une vidéo ou un dossier dans la fenêtre.
+2. Vidéo : choisissez éventuellement le début et la fin. Cliquez **Assembler le panorama**.
+3. **Projection** : choisissez une projection, glissez l'image pour la recentrer ou la redresser.
+4. **Recadrage** : *Sans vide* ou *Tout le contenu*, puis activez **Compléter les bords vides**.
+5. **Exporter…**
+
+Conseils de prise de vue :
+
+- tournez autour de l'appareil, pas autour du sujet ;
+- gardez 30 à 50 % de recouvrement entre les photos ;
+- en vidéo, balayez lentement et régulièrement.
+
+Pour une sphère complète, faites une rangée à l'horizon, une vers le haut, une vers le bas, puis le zénith et le nadir.
+
+## Architecture
+
+```
+ui/            Interface Svelte 5 (WebView2)        ─┐
+src-tauri/     Application Tauri 2 (commandes, événements de progression)
+crates/panocore/  Cœur Rust, testable sans interface ─┘
+   pto.rs        lecture/écriture des projets Hugin (.pto)
+   engine.rs     découverte et exécution des outils (annulation, sans fenêtre console)
+   align.rs      pto_gen → cpfind → cpclean → linefind → autooptimiser → pano_modify
+                 (2e passe « prealigned » pour les vidéos : bouclage 360°, rangées)
+   video.rs      ffmpeg, corrélation de phase, sélection des images nettes
+   render.rs     nona + enblend (export) / verdandi (aperçu)
+   project.rs    orchestration : sources → alignement → vue → aperçu → export
+   crop.rs       recadrage automatique
+   fill.rs       complétion (push-pull, tuiles LaMa, raccord 360°, pôles)
+   lama.rs       ONNX Runtime (DirectML / CPU), téléchargement du modèle
+   export.rs     JPEG + XMP GPano, PNG, TIFF
+crates/panocraft-cli/  la même chaîne en ligne de commande
+engine/        (généré) Hugin, enblend, ffmpeg, ONNX Runtime pour Windows
+```
+
+Les outils Hugin sont appelés comme programmes séparés. Ils travaillent dans `%LOCALAPPDATA%\PanoCraft\work`, sur des copies aux noms ASCII. Les aperçus sont calculés sur des images réduites. Seul l'export travaille en pleine résolution.
+
+## Compiler
+
+Prérequis Windows : Rust (stable), Node 22, PowerShell 7.
+
+```powershell
+pwsh scripts/fetch-engine.ps1          # télécharge Hugin, ffmpeg (LGPL), ONNX Runtime DirectML → engine/
+cd ui; npm ci; cd ..
+./ui/node_modules/.bin/tauri dev       # lancer en développement
+./ui/node_modules/.bin/tauri build     # installateur → target/release/bundle/nsis/
+```
+
+La CI (`.github/workflows/build.yml`) exécute les tests et assemble des panoramas de test sous Linux et sous Windows. Elle produit aussi l'installateur à chaque push.
+
+En ligne de commande (Linux avec `hugin-tools enblend ffmpeg`, ou Windows avec `PANOCRAFT_ENGINE=engine`) :
+
+```sh
+python3 scripts/make_test_data.py testdata          # jeux de test synthétiques (photos, sphère, vidéos)
+cargo run --release -p panocraft-cli -- stitch testdata/video/loop360.mp4 -o boucle.jpg --fill fast
+cargo run --release -p panocraft-cli -- stitch testdata/sphere/*.jpg -o sphere.jpg --crop all
+```
+
+Pour la complétion IA hors installateur, définissez `ORT_DYLIB_PATH` vers `onnxruntime.dll` ou `libonnxruntime.so`.
+
+## Limites connues
+
+- **Parallaxe :** des sujets proches, photographiés en déplaçant l'appareil, laissent des fantômes. C'est inhérent à l'assemblage par rotation.
+- **Vidéo :** la qualité dépend de la source. Le *rolling shutter*, le flou de bougé et la compression réduisent la netteté. Les vidéos HDR (HLG/Dolby Vision) sont converties sans mappage de tons, donc avec des couleurs ternes.
+- **Formats :** le HEIC/HEIF des iPhone n'est pas encore lu (exportez en JPEG). Le RAW non plus.
+- **Complétion IA :** elle *invente* un contenu plausible. C'est excellent pour le ciel, le sol ou les textures, moins pour de grandes structures. Sans GPU DirectX 12, elle tourne sur le CPU : comptez quelques dizaines de secondes à quelques minutes.
+- **Objectif inconnu :** sans données EXIF ni choix d'objectif, le champ de vision est estimé (65° en vidéo), puis optimisé.
+
+## Licences
+
+PanoCraft est distribué sous **GPL-3.0-or-later** (voir `LICENSE`). Composants embarqués, avec leurs licences dans `LICENSES/` une fois installés :
+
+| Composant | Licence |
+|---|---|
+| Hugin, enblend/enfuse | GPL-2.0-or-later |
+| FFmpeg (build LGPL) | LGPL-2.1-or-later |
+| ONNX Runtime, DirectML | MIT, licence DirectML de Microsoft |
+| Modèle LaMa (téléchargé au premier usage) | Apache-2.0 |
