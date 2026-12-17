@@ -89,13 +89,17 @@ pub fn content_bounds(mask: &[bool], w: u32, h: u32) -> Option<PxRect> {
     (x0 != u32::MAX).then(|| PxRect { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 })
 }
 
-/// Shrinks a rectangle by `px` on each side (safety margin when the mask came
-/// from a low resolution preview).
-pub fn inset(r: PxRect, px: u32) -> PxRect {
+/// Shrinks a rectangle by `px` on each side that does not touch the canvas border
+/// (safety margin when the mask came from a low resolution preview).
+pub fn inset(r: PxRect, px: u32, cw: u32, ch: u32) -> PxRect {
     if r.w <= 2 * px + 1 || r.h <= 2 * px + 1 {
         return r;
     }
-    PxRect { x: r.x + px, y: r.y + px, w: r.w - 2 * px, h: r.h - 2 * px }
+    let l = if r.x > 0 { px } else { 0 };
+    let t = if r.y > 0 { px } else { 0 };
+    let rr = if r.x + r.w < cw { px } else { 0 };
+    let b = if r.y + r.h < ch { px } else { 0 };
+    PxRect { x: r.x + l, y: r.y + t, w: r.w - l - rr, h: r.h - t - b }
 }
 
 #[cfg(test)]

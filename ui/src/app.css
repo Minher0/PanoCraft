@@ -1,0 +1,287 @@
+/* PanoCraft design tokens: tonal dark theme, M3-style roles, spring motion. */
+:root {
+  color-scheme: dark;
+
+  /* colour roles */
+  --surface: #121316;
+  --surface-dim: #0d0e10;
+  --surface-container-low: #191a1e;
+  --surface-container: #1e2025;
+  --surface-container-high: #282a30;
+  --surface-container-highest: #33353c;
+  --on-surface: #e5e5ea;
+  --on-surface-variant: #a5a7b0;
+  --outline: #464952;
+  --outline-variant: #30323a;
+  --primary: #9cc2ff;
+  --on-primary: #0a1f3f;
+  --primary-container: #24375a;
+  --on-primary-container: #d8e5ff;
+  --tertiary: #f3c37e;
+  --error: #ffb4ab;
+  --error-container: #5c1d18;
+  --scrim: rgb(5 6 8 / 0.62);
+  --state-hover: rgb(229 229 234 / 0.08);
+  --state-press: rgb(229 229 234 / 0.12);
+
+  /* shape */
+  --r-xs: 8px;
+  --r-s: 12px;
+  --r-m: 16px;
+  --r-l: 20px;
+  --r-xl: 28px;
+  --r-pill: 999px;
+
+  /* spacing (4/8 grid) */
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 24px;
+  --s-6: 32px;
+  --s-7: 48px;
+
+  /* type */
+  --font: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+
+  /* springs (see motionist tokens) */
+  --spring-z1: linear(0, 0.0028 0.8%, 0.0162 2.1%, 0.0386 3.3%, 0.0786 5%, 0.1529 7.5%, 0.3617 13.8%, 0.467 17.1%, 0.5612 20.4%, 0.6334 23.3%, 0.7041 26.7%, 0.7631 30%, 0.8169 33.8%, 0.8596 37.5%, 0.8992 42.1%, 0.9304 47.1%, 0.9538 52.5%, 0.9715 58.8%, 0.9831 65.4%, 0.9913 73.8%, 1);
+  --spring-z09: linear(0, 0.0051 1.2%, 0.0193 2.5%, 0.0494 4.2%, 0.0892 5.8%, 0.1738 8.8%, 0.3907 15.4%, 0.4937 18.8%, 0.5869 22.1%, 0.6684 25.4%, 0.7378 28.7%, 0.7958 32.1%, 0.8434 35.4%, 0.8858 39.2%, 0.9216 43.3%, 0.9499 47.9%, 0.9721 53.3%, 0.9866 59.2%, 0.9954 65.8%, 1 73.8%, 1);
+  --spring-z08: linear(0, 0.0053 1.2%, 0.0267 2.9%, 0.0612 4.6%, 0.1054 6.2%, 0.1981 9.2%, 0.4342 15.8%, 0.5323 18.8%, 0.6338 22.1%, 0.7116 25%, 0.7784 27.9%, 0.8417 31.2%, 0.892 34.6%, 0.931 37.9%, 0.9632 41.7%, 0.9855 45.4%, 1.0024 50%, 1.0117 55%, 1.0148 64.6%, 1);
+  --spring-z06: linear(0, 0.0077 1.2%, 0.029 2.5%, 0.0619 3.8%, 0.1199 5.4%, 0.1716 6.7%, 0.2481 8.3%, 0.5391 14.2%, 0.6567 16.7%, 0.7624 19.2%, 0.8535 21.7%, 0.9287 24.2%, 0.9882 26.7%, 1.0326 29.2%, 1.0636 31.7%, 1.0777 33.3%, 1.0889 35.4%, 1.0944 39.6%, 1.0816 44.6%, 1.0192 58.8%, 0.998 67.1%, 0.991 77.9%, 1);
+  --motion-fast-spatial: 360ms var(--spring-z06);
+  --motion-default-spatial: 430ms var(--spring-z08);
+  --motion-slow-spatial: 600ms var(--spring-z08);
+  --motion-fast-effects: 150ms var(--spring-z1);
+  --motion-default-effects: 230ms var(--spring-z1);
+  --motion-slow-effects: 330ms var(--spring-z1);
+  --motion-chrome: 320ms var(--spring-z09);
+}
+
+@supports not (transition-timing-function: linear(0, 1)) {
+  :root {
+    --spring-z1: cubic-bezier(0.2, 0, 0, 1);
+    --spring-z09: cubic-bezier(0.2, 0, 0, 1);
+    --spring-z08: cubic-bezier(0.3, 1.1, 0.4, 1);
+    --spring-z06: cubic-bezier(0.3, 1.35, 0.4, 1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-fast-spatial: 0ms linear;
+    --motion-default-spatial: 0ms linear;
+    --motion-slow-spatial: 0ms linear;
+    --motion-chrome: 0ms linear;
+    --motion-fast-effects: 120ms linear;
+    --motion-default-effects: 120ms linear;
+    --motion-slow-effects: 120ms linear;
+  }
+  .decorative {
+    animation: none !important;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--surface);
+  color: var(--on-surface);
+  font: 14px/1.45 var(--font);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  overflow: hidden;
+}
+
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
+h1,
+h2,
+h3 {
+  font-family: var(--font-display);
+  margin: 0;
+}
+
+/* --- buttons ------------------------------------------------------------ */
+.btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--s-2);
+  min-height: 40px;
+  padding: 0 var(--s-5);
+  border: 0;
+  border-radius: var(--r-pill);
+  background: var(--surface-container-high);
+  color: var(--on-surface);
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    transform var(--motion-fast-spatial),
+    background-color var(--motion-default-effects),
+    color var(--motion-default-effects);
+}
+.btn:hover {
+  background: var(--surface-container-highest);
+}
+.btn:active {
+  transform: scale(0.98);
+}
+.btn.primary {
+  background: var(--primary);
+  color: var(--on-primary);
+}
+.btn.primary:hover {
+  background: #b3d0ff;
+}
+.btn.ghost {
+  background: transparent;
+  color: var(--on-surface-variant);
+}
+.btn.ghost:hover {
+  background: var(--state-hover);
+  color: var(--on-surface);
+}
+.btn.large {
+  min-height: 52px;
+  padding: 0 var(--s-6);
+  font-size: 15px;
+}
+.btn:disabled {
+  opacity: 0.38;
+  pointer-events: none;
+}
+
+/* --- segmented / pills -------------------------------------------------- */
+.segmented {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--r-pill);
+  background: var(--surface-container);
+}
+.segmented button {
+  min-height: 34px;
+  padding: 0 var(--s-4);
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--on-surface-variant);
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color var(--motion-default-effects),
+    color var(--motion-default-effects),
+    transform var(--motion-fast-spatial);
+}
+.segmented button:hover {
+  background: var(--state-hover);
+  color: var(--on-surface);
+}
+.segmented button:active {
+  transform: scale(0.97);
+}
+.segmented button[aria-pressed="true"],
+.segmented button[aria-selected="true"] {
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 var(--s-3);
+  border-radius: var(--r-pill);
+  background: rgb(18 19 22 / 0.72);
+  backdrop-filter: blur(12px);
+  color: var(--on-surface-variant);
+  font-size: 12px;
+  font-weight: 600;
+}
+.chip.warn {
+  color: var(--tertiary);
+}
+
+.muted {
+  color: var(--on-surface-variant);
+}
+
+label.field {
+  display: grid;
+  gap: var(--s-2);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--on-surface-variant);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+input[type="range"] {
+  accent-color: var(--primary);
+  width: 100%;
+}
+
+.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-3);
+  cursor: pointer;
+  font-weight: 600;
+}
+.switch input {
+  flex-shrink: 0;
+  appearance: none;
+  position: relative;
+  width: 44px;
+  height: 26px;
+  margin: 0;
+  border-radius: var(--r-pill);
+  background: var(--surface-container-highest);
+  cursor: pointer;
+  transition: background-color var(--motion-default-effects);
+}
+.switch input::after {
+  content: "";
+  position: absolute;
+  top: 5px;
+  left: 5px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--on-surface-variant);
+  transition:
+    transform var(--motion-fast-spatial),
+    background-color var(--motion-default-effects),
+    width var(--motion-fast-spatial);
+}
+.switch input:checked {
+  background: var(--primary);
+}
+.switch input:checked::after {
+  transform: translateX(18px);
+  background: var(--on-primary);
+}

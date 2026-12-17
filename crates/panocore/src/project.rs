@@ -370,8 +370,8 @@ impl Project {
         let mask = imageops::valid_mask(&img, 255);
         let coverage = mask.iter().filter(|&&b| b).count() as f32 / mask.len().max(1) as f32;
         let full = crop::PxRect { x: 0, y: 0, w: pw, h: ph };
-        // inset a little (the mask comes from a low resolution render), unless nothing is missing
-        let auto = crop::largest_valid_rect(&mask, pw, ph).map(|r| if r == full { r } else { crop::inset(r, 1) }).unwrap_or(full);
+        // inset a little (the mask comes from a low resolution render), except along canvas borders
+        let auto = crop::largest_valid_rect(&mask, pw, ph).map(|r| crop::inset(r, 1, pw, ph)).unwrap_or(full);
         let bounds = crop::content_bounds(&mask, pw, ph).unwrap_or(crop::PxRect { x: 0, y: 0, w: pw, h: ph });
         let path = dir.join(format!("preview_{}.png", self.rev()));
         img.save(&path)?;

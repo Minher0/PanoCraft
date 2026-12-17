@@ -1,0 +1,297 @@
+<script lang="ts">
+  import { fileUrl, type LensType, type SourceSummary, type StitchSettings } from "./api";
+
+  let { sources, onStitch, onBack }: { sources: SourceSummary; onStitch: (s: StitchSettings) => void; onBack: () => void } = $props();
+
+  const isVideo = $derived(sources.kind === "video");
+  const duration = $derived(sources.video?.duration ?? 0);
+
+  // lens presets: [id, label, lens, hfov]
+  type Preset = { id: string; label: string; lens: LensType; hfov: number | null; hint: string };
+  const photoPresets: Preset[] = [
+    { id: "auto", label: "Automatique", lens: "rectilinear", hfov: null, hint: "D'après les informations de l'appareil (EXIF)" },
+    { id: "wide", label: "Ultra grand-angle", lens: "rectilinear", hfov: 100, hint: "Objectif 0,5× des smartphones" },
+    { id: "fisheye", label: "Fisheye", lens: "fisheye", hfov: null, hint: "Objectif fisheye ou caméra d'action" },
+  ];
+  const videoPresets: Preset[] = [
+    { id: "phone", label: "Smartphone", lens: "rectilinear", hfov: null, hint: "Caméra principale (≈ 65°)" },
+    { id: "wide", label: "Ultra grand-angle", lens: "rectilinear", hfov: 100, hint: "Objectif 0,5×" },
+    { id: "action", label: "Caméra d'action", lens: "fisheye", hfov: 120, hint: "GoPro, DJI… en mode large" },
+  ];
+  const presets = $derived(isVideo ? videoPresets : photoPresets);
+  let presetId = $state("");
+  const preset = $derived(presets.find((p) => p.id === presetId) ?? presets[0]);
+
+  let start = $state(0);
+  let end = $state(0);
+  let dense = $state(false);
+  let showOptions = $state(false);
+  let videoEl: HTMLVideoElement | undefined = $state();
+
+  $effect(() => {
+    end = duration;
+    start = 0;
+  });
+
+  const fmt = (t: number) => `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, "0")}`;
+
+  function seek(t: number) {
+    if (videoEl) videoEl.currentTime = t;
+  }
+
+  function go() {
+    onStitch({
+      lens: preset.lens,
+      hfov: preset.hfov,
+      range: isVideo ? { start: start > 0.05 ? start : null, end: end < duration - 0.05 ? end : null } : { start: null, end: null },
+      video_step: dense ? 0.3 : 0.4,
+      max_frames: dense ? 110 : 80,
+    });
+  }
+</script>
+
+<section class="sources">
+  <div class="content">
+    {#if isVideo && sources.video}
+      <div class="video">
+        <!-- svelte-ignore a11y_media_has_caption -->
+        <video bind:this={videoEl} src={fileUrl(sources.files[0])} controls preload="metadata" poster={sources.thumbs[0] ? fileUrl(sources.thumbs[0]) : undefined}></video>
+        <div class="strip" aria-hidden="true">
+          {#each sources.thumbs as t}
+            <img src={fileUrl(t)} alt="" />
+          {/each}
+          <div class="sel" style:left="{(start / duration) * 100}%" style:right="{100 - (end / duration) * 100}%"></div>
+        </div>
+        <div class="range">
+          <label class="field">
+            Début · {fmt(start)}
+            <input type="range" min="0" max={duration} step="0.1" bind:value={start} oninput={() => { if (start > end - 0.5) start = Math.max(0, end - 0.5); seek(start); }} />
+          </label>
+          <label class="field">
+            Fin · {fmt(end)}
+            <input type="range" min="0" max={duration} step="0.1" bind:value={end} oninput={() => { if (end < start + 0.5) end = Math.min(duration, start + 0.5); seek(end); }} />
+          </label>
+        </div>
+        <p class="muted meta">
+          {sources.video.width}×{sources.video.height} · {sources.video.fps.toFixed(0)} i/s · {fmt(duration)} — seule la partie sélectionnée est utilisée.
+        </p>
+      </div>
+    {:else}
+      <div class="grid">
+        {#each sources.thumbs as t, i}
+          <figure style:animation-delay="{Math.min(i, 20) * 35}ms">
+            {#if t}<img src={fileUrl(t)} alt={sources.files[i]} />{:else}<div class="noimg">?</div>{/if}
+          </figure>
+        {/each}
+      </div>
+    {/if}
+  </div>
+
+  <aside>
+    <h2>{isVideo ? "Vidéo" : `${sources.files.length} photos`}</h2>
+    <p class="muted name" title={sources.files.join("\n")}>{sources.files.map((f) => f.split(/[\\/]/).pop()).slice(0, 3).join(", ")}{sources.files.length > 3 ? "…" : ""}</p>
+
+    <button class="btn primary large go" onclick={go}>Assembler le panorama</button>
+
+    <button class="disclosure" aria-expanded={showOptions} onclick={() => (showOptions = !showOptions)}>
+      Options <span class="chev" class:open={showOptions}>›</span>
+    </button>
+    {#if showOptions}
+      <div class="options">
+        <div class="field">Objectif</div>
+        <div class="presets">
+          {#each presets as p}
+            <button class="preset" aria-pressed={preset.id === p.id} onclick={() => (presetId = p.id)}>
+              <strong>{p.label}</strong>
+              <span class="muted">{p.hint}</span>
+            </button>
+          {/each}
+        </div>
+        {#if isVideo}
+          <label class="switch">
+            <input type="checkbox" bind:checked={dense} />
+            Plus d'images (scènes difficiles, mouvements rapides)
+          </label>
+        {/if}
+      </div>
+    {/if}
+    <div class="spacer"></div>
+    <button class="btn ghost" onclick={onBack}>Changer de fichiers</button>
+  </aside>
+</section>
+
+<style>
+  .sources {
+    display: grid;
+    grid-template-columns: 1fr 340px;
+    height: 100%;
+  }
+  .content {
+    min-width: 0;
+    overflow: auto;
+    padding: var(--s-5);
+  }
+  aside {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s-3);
+    padding: var(--s-5);
+    border-left: 1px solid var(--outline-variant);
+    background: var(--surface-container-low);
+    overflow: auto;
+  }
+  h2 {
+    font-size: 22px;
+  }
+  .name {
+    margin: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .go {
+    margin: var(--s-3) 0;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    gap: var(--s-3);
+  }
+  figure {
+    margin: 0;
+    aspect-ratio: 4 / 3;
+    border-radius: var(--r-s);
+    overflow: hidden;
+    background: var(--surface-container);
+    animation: enter var(--motion-slow-spatial) both;
+  }
+  figure img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .noimg {
+    display: grid;
+    place-items: center;
+    height: 100%;
+    color: var(--on-surface-variant);
+  }
+  @keyframes enter {
+    from {
+      opacity: 0;
+      transform: translateY(24px) scale(0.96);
+    }
+  }
+  .video {
+    display: grid;
+    gap: var(--s-4);
+    max-width: 1100px;
+    margin: 0 auto;
+  }
+  video {
+    width: 100%;
+    max-height: 56vh;
+    border-radius: var(--r-l);
+    background: #000;
+  }
+  .strip {
+    position: relative;
+    display: flex;
+    height: 56px;
+    border-radius: var(--r-s);
+    overflow: hidden;
+  }
+  .strip img {
+    flex: 1;
+    min-width: 0;
+    object-fit: cover;
+    opacity: 0.45;
+  }
+  .sel {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    border: 2px solid var(--primary);
+    border-radius: var(--r-s);
+    box-shadow: 0 0 0 999px rgb(0 0 0 / 0.35);
+    background: rgb(156 194 255 / 0.12);
+  }
+  .range {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: var(--s-5);
+  }
+  .meta {
+    margin: 0;
+    font-size: 13px;
+  }
+  .disclosure {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    min-height: 40px;
+    padding: 0 var(--s-2);
+    border: 0;
+    border-radius: var(--r-s);
+    background: none;
+    color: var(--on-surface-variant);
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .disclosure:hover {
+    background: var(--state-hover);
+  }
+  .chev {
+    display: inline-block;
+    transition: transform var(--motion-fast-spatial);
+  }
+  .chev.open {
+    transform: rotate(90deg);
+  }
+  .options {
+    display: grid;
+    gap: var(--s-3);
+    animation: enter var(--motion-default-spatial) both;
+  }
+  .presets {
+    display: grid;
+    gap: var(--s-2);
+  }
+  .preset {
+    display: grid;
+    gap: 2px;
+    text-align: left;
+    padding: var(--s-3) var(--s-4);
+    border: 1px solid var(--outline-variant);
+    border-radius: var(--r-m);
+    background: transparent;
+    cursor: pointer;
+    transition:
+      background-color var(--motion-default-effects),
+      border-color var(--motion-default-effects);
+  }
+  .preset span {
+    font-size: 12px;
+  }
+  .preset:hover {
+    background: var(--state-hover);
+  }
+  .preset[aria-pressed="true"] {
+    border-color: transparent;
+    background: var(--primary-container);
+    color: var(--on-primary-container);
+  }
+  .preset[aria-pressed="true"] span {
+    color: var(--on-primary-container);
+    opacity: 0.8;
+  }
+  .spacer {
+    flex: 1;
+  }
+  @media (max-width: 960px) {
+    .sources {
+      grid-template-columns: 1fr 300px;
+    }
+  }
+</style>
