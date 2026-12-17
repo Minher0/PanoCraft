@@ -88,9 +88,16 @@ Get-ChildItem -Path $extract -Recurse -Include COPYING*, LICENSE*, AUTHORS* -Err
 Set-Content -Path "$engine\LICENSES\hugin\SOURCE.txt" -Value "Hugin $HuginVersion (GPL-2.0-or-later) and enblend/enfuse (GPL-2.0-or-later).`r`nSource code: https://sourceforge.net/projects/hugin/files/hugin/hugin-$major/ and https://sourceforge.net/projects/enblend/"
 
 # ---------------------------------------------------------------------------
-# ffmpeg (LGPL, static) from BtbN's builds
-$ffName = "ffmpeg-$FfmpegRelease-latest-win64-lgpl-$($FfmpegRelease.TrimStart('n')).zip"
-$ffZip = Get-File "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$ffName" $ffName
+# ffmpeg (LGPL, static) from BtbN's builds — asset names change over time, so ask the API
+$headers = @{ "User-Agent" = "PanoCraft-build" }
+if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $env:GITHUB_TOKEN" }
+$rel = Invoke-RestMethod -Uri "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest" -Headers $headers
+$assets = $rel.assets | Where-Object { $_.name -like "*win64-lgpl*.zip" -and $_.name -notlike "*shared*" }
+$asset = $assets | Where-Object { $_.name -like "ffmpeg-$FfmpegRelease*" } | Select-Object -First 1
+if (-not $asset) { $asset = $assets | Select-Object -First 1 }
+if (-not $asset) { throw "Aucune archive ffmpeg win64 LGPL trouvée" }
+Write-Host "ffmpeg : $($asset.name)"
+$ffZip = Get-File $asset.browser_download_url $asset.name
 $ffDir = Join-Path $cache "ffmpeg"
 if (Test-Path $ffDir) { Remove-Item -Recurse -Force $ffDir }
 Expand-Archive -Path $ffZip -DestinationPath $ffDir

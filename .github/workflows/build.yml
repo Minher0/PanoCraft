@@ -108,6 +108,8 @@ jobs:
           key: engine-${{ hashFiles('scripts/fetch-engine.ps1') }}
       - name: Assemble engine (Hugin, ffmpeg, ONNX Runtime DirectML)
         shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: ./scripts/fetch-engine.ps1
       - run: npm ci
         working-directory: ui
