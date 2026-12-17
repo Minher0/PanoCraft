@@ -116,6 +116,14 @@ def render_view(scene, yaw, pitch, roll, hfov, w, h):
     return np.clip(c, 0, 255).astype(np.uint8)
 
 
+def video_codec_args():
+    """libx264 when available, else ffmpeg's native MPEG-4 encoder (LGPL builds)."""
+    enc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+    if "libx264" in enc:
+        return ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20"]
+    return ["-c:v", "mpeg4", "-pix_fmt", "yuv420p", "-q:v", "3"]
+
+
 def exif_for(hfov, w):
     f35 = 18.0 / math.tan(math.radians(hfov) / 2)  # 36mm wide full frame
     exif = Image.Exif()
@@ -160,7 +168,7 @@ def main(out):
         vw, vh, vfov, fps, secs = 1280, 720, 70.0, 30, 10
         n = fps * secs
         cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{vw}x{vh}", "-r", str(fps), "-i", "-",
-               "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", os.path.join(out, "video", "loop360.mp4")]
+               *video_codec_args(), os.path.join(out, "video", "loop360.mp4")]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
         for k in range(n):
             t = k / (n - 1)
@@ -174,7 +182,7 @@ def main(out):
         vw, vh, vfov, fps, secs = 1280, 720, 65.0, 30, 6
         n = fps * secs
         cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{vw}x{vh}", "-r", str(fps), "-i", "-",
-               "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", os.path.join(out, "video", "pan.mp4")]
+               *video_codec_args(), os.path.join(out, "video", "pan.mp4")]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
         for k in range(n):
             t = k / (n - 1)

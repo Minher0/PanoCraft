@@ -38,6 +38,9 @@ pub fn is_video(path: &Path) -> bool {
 
 /// Reads stream information from `ffmpeg -i` (no ffprobe needed).
 pub fn probe(engine: &Engine, path: &Path) -> Result<VideoInfo> {
+    if !path.is_file() {
+        bail!("vidéo introuvable : {}", path.display());
+    }
     let out = engine
         .command("ffmpeg")
         .args(["-hide_banner", "-i"])
