@@ -169,7 +169,7 @@ pub fn align(engine: &Engine, dir: &Path, images: &[PathBuf], opts: &AlignOption
     // 3. clean + verticals + optimise
     ctx.check()?;
     engine.run("cpclean", &args(&["-o", "p2.pto", "p1.pto"]), dir, ctx, &mut |_| {})?;
-    ctx.report("optimize", "Détection des verticales…", 0.0);
+    ctx.report("optimize", "Détection des verticales…", w_cp + 0.05);
     if engine.run("linefind", &args(&["-o", "p3.pto", "p2.pto"]), dir, ctx, &mut |_| {}).is_err() {
         std::fs::copy(dir.join("p2.pto"), dir.join("p3.pto"))?;
     }
@@ -220,14 +220,69 @@ fn ensure_fov(path: &Path, opts: &AlignOptions) -> Result<()> {
 
 /// Normalises the output (crop removed, 360° snapped) and returns its summary.
 fn finalize(engine: &Engine, dir: &Path, input: &str, out: &Path, ctx: &JobCtx) -> Result<PanoInfo> {
-    let mut pto = Pto::load(&dir.join(input))?;
+    // Hugin's own projection choice (autooptimiser -s) is not stable from one run
+    // to the next: measure the real angular extent in equirectangular, then decide.
+    let measured = dir.join("measure.pto");
+    engine.run(
+        "pano_modify",
+        &args(&["--projection=2", "--fov=AUTO", "--canvas=AUTO", "-o", "measure.pto", input]),
+        dir,
+        ctx,
+        &mut |_| {},
+    )?;
+    let m = Pto::load(&measured)?;
+    let (mw, mh) = m.canvas();
+    let hfov = m.hfov();
+    let vfov = if mw > 0 { hfov * mh as f64 / mw as f64 } else { 0.0 };
+    let projection = auto_projection(hfov, vfov);
+    engine.run(
+        "pano_modify",
+        &[format!("--projection={projection}"), "--fov=AUTO".into(), "--canvas=AUTO".into(), "-o".into(), "auto.pto".into(), "measure.pto".into()],
+        dir,
+        ctx,
+        &mut |_| {},
+    )?;
+    let mut pto = Pto::load(&dir.join("auto.pto"))?;
     pto.set_crop(None);
     pto.set_output_format("TIFF_m c:LZW r:CROP");
     let tmp = dir.join("final_in.pto");
     pto.save(&tmp)?;
     let snapped = snap_360(engine, dir, &tmp, ctx)?;
-    std::fs::copy(&snapped, out).with_context(|| "copie du projet aligné")?;
-    info_of(&Pto::load(out)?)
+    let mut pto = Pto::load(&snapped)?;
+    cap_canvas(&mut pto, MAX_CANVAS_PIXELS);
+    pto.save(out).with_context(|| "copie du projet aligné")?;
+    info_of(&pto)
+}
+
+/// Largest canvas PanoCraft will render (pixels): beyond that the tools run out of memory.
+pub const MAX_CANVAS_PIXELS: u64 = 600_000_000;
+
+/// Scales the canvas down so that it holds at most `max_px` pixels.
+pub fn cap_canvas(pto: &mut Pto, max_px: u64) {
+    let (w, h) = pto.canvas();
+    if (w as u64) * (h as u64) > max_px {
+        let s = ((max_px as f64) / (w as f64 * h as f64)).sqrt();
+        pto.set_canvas(((w as f64 * s) as u32).max(16), ((h as f64 * s) as u32).max(16));
+    }
+}
+
+/// Projection for a panorama covering `hfov`×`vfov` degrees (equirectangular measure).
+pub fn auto_projection(hfov: f64, vfov: f64) -> i32 {
+    if hfov >= 300.0 {
+        if vfov >= 120.0 {
+            proj::EQUIRECTANGULAR
+        } else {
+            proj::CYLINDRICAL
+        }
+    } else if vfov > 110.0 {
+        proj::EQUIRECTANGULAR
+    } else if hfov <= 95.0 && vfov <= 95.0 {
+        proj::RECTILINEAR
+    } else if vfov <= 100.0 {
+        proj::CYLINDRICAL
+    } else {
+        proj::EQUIRECTANGULAR
+    }
 }
 
 /// If a cylindrical/equirectangular panorama covers (almost) 360°, make it exactly
@@ -291,4 +346,27 @@ pub fn info_of(pto: &Pto) -> Result<PanoInfo> {
         unconnected_images: unconnected,
         control_points: pto.control_point_count(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projection_choice() {
+        assert_eq!(auto_projection(60.0, 45.0), proj::RECTILINEAR);
+        assert_eq!(auto_projection(212.0, 53.0), proj::CYLINDRICAL);
+        assert_eq!(auto_projection(360.0, 57.0), proj::CYLINDRICAL);
+        assert_eq!(auto_projection(360.0, 180.0), proj::EQUIRECTANGULAR);
+        assert_eq!(auto_projection(150.0, 130.0), proj::EQUIRECTANGULAR);
+        assert_eq!(vfov_of(proj::EQUIRECTANGULAR, 360.0, 2000, 1000), 180.0);
+    }
+
+    #[test]
+    fn canvas_cap() {
+        let mut pto = Pto::parse("p f0 w300000 h300000 v179\n");
+        cap_canvas(&mut pto, MAX_CANVAS_PIXELS);
+        let (w, h) = pto.canvas();
+        assert!((w as u64) * (h as u64) <= MAX_CANVAS_PIXELS && w > 20_000);
+    }
 }

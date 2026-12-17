@@ -229,10 +229,16 @@ async fn preview_fill(app: AppHandle, state: State<'_, Shared>, crop: NRect, mod
     .await
 }
 
+/// Async so that waiting for the project lock never blocks the UI thread.
 #[tauri::command]
-fn full_size(state: State<'_, Shared>) -> CmdResult<(u32, u32)> {
-    let guard = state.project.lock().unwrap();
-    guard.as_ref().ok_or("aucun panorama")?.full_size().map_err(err)
+async fn full_size(state: State<'_, Shared>) -> CmdResult<(u32, u32)> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = state.project.lock().unwrap();
+        guard.as_ref().ok_or_else(|| "aucun panorama".to_string())?.full_size().map_err(err)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

@@ -400,12 +400,7 @@ impl Project {
                 pto = Pto::load(&capped)?;
             }
             // keep outputs reasonable (huge canvases come from extreme projections)
-            let (w, h) = pto.canvas();
-            let max_px = 600_000_000u64;
-            if (w as u64) * (h as u64) > max_px {
-                let s = ((max_px as f64) / (w as f64 * h as f64)).sqrt();
-                pto.set_canvas((w as f64 * s) as u32, (h as f64 * s) as u32);
-            }
+            align::cap_canvas(&mut pto, align::MAX_CANVAS_PIXELS);
             let path = dir.join(format!("view_{r}_final.pto"));
             pto.save(&path)?;
             self.current = Some(path);
