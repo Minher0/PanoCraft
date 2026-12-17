@@ -106,7 +106,53 @@ pub struct Preview {
     pub bounds: NRect,
     /// Share of the canvas covered by images.
     pub coverage: f32,
+    /// Low resolution coverage mask (one byte per cell: 255 = image, 0 = empty), base64.
+    pub mask: String,
+    pub mask_width: u32,
+    pub mask_height: u32,
     pub info: PanoInfo,
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// Downsamples a coverage mask: a cell is empty if any pixel in it is empty.
+fn small_mask(mask: &[bool], w: u32, h: u32, max_w: u32) -> (Vec<u8>, u32, u32) {
+    let mw = w.min(max_w).max(1);
+    let mh = ((h as u64 * mw as u64) / w.max(1) as u64).max(1) as u32;
+    let mut out = vec![255u8; (mw * mh) as usize];
+    for y in 0..h {
+        let my = (y as u64 * mh as u64 / h as u64) as u32;
+        for x in 0..w {
+            if !mask[(y * w + x) as usize] {
+                let mx = (x as u64 * mw as u64 / w as u64) as u32;
+                out[(my * mw + mx) as usize] = 0;
+            }
+        }
+    }
+    (out, mw, mh)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn base64_matches_reference() {
+        assert_eq!(super::base64(b"Man"), "TWFu");
+        assert_eq!(super::base64(b"Ma"), "TWE=");
+        assert_eq!(super::base64(b"M"), "TQ==");
+        let (m, w, h) = super::small_mask(&[true, false, true, true], 2, 2, 1);
+        assert_eq!((m, w, h), (vec![0], 1, 1));
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -397,7 +443,19 @@ impl Project {
         let bounds = crop::content_bounds(&mask, pw, ph).unwrap_or(crop::PxRect { x: 0, y: 0, w: pw, h: ph });
         let path = dir.join(format!("preview_{}.png", self.rev()));
         img.save(&path)?;
-        Ok(Preview { path, width: pw, height: ph, autocrop: NRect::from_px(auto, pw, ph), bounds: NRect::from_px(bounds, pw, ph), coverage, info })
+        let (small, mask_width, mask_height) = small_mask(&imageops::valid_mask(&img, 200), pw, ph, 400);
+        Ok(Preview {
+            path,
+            width: pw,
+            height: ph,
+            autocrop: NRect::from_px(auto, pw, ph),
+            bounds: NRect::from_px(bounds, pw, ph),
+            coverage,
+            mask: base64(&small),
+            mask_width,
+            mask_height,
+            info,
+        })
     }
 
     /// Completes the empty areas of a preview inside `crop`; returns the PNG of the cropped result.

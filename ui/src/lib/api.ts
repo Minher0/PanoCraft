@@ -24,7 +24,11 @@ export interface PanoInfo {
   is360: boolean; full_sphere: boolean; image_count: number;
   used_images: number[]; unconnected_images: number[]; control_points: number;
 }
-export interface Preview { path: string; width: number; height: number; autocrop: NRect; bounds: NRect; coverage: number; info: PanoInfo }
+export interface Preview {
+  path: string; width: number; height: number; autocrop: NRect; bounds: NRect; coverage: number;
+  /** base64 bytes, 255 = image, 0 = empty */
+  mask: string; mask_width: number; mask_height: number; info: PanoInfo;
+}
 export interface StitchOutcome { info: PanoInfo; preview: Preview; images: number }
 export interface View { projection: Projection; yaw: number; pitch: number; roll: number }
 export interface FillPreview { path: string; crop: NRect; device: string }
@@ -84,6 +88,7 @@ const mockInfo: PanoInfo = {
 
 const mockPreview = (): Preview => ({
   path: "/demo/preview.png", width: 2000, height: 345,
+  mask: btoa(String.fromCharCode(...Array.from({ length: 40 * 7 }, (_, i) => (Math.floor(i / 40) % 6 === 0 ? 0 : 255)))), mask_width: 40, mask_height: 7,
   autocrop: { x: 0, y: 0.255, w: 1, h: 0.5 }, bounds: { x: 0, y: 0.02, w: 1, h: 0.96 }, coverage: 0.76, info: mockInfo,
 });
 

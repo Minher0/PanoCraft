@@ -203,8 +203,7 @@ h3 {
 .segmented button:active {
   transform: scale(0.97);
 }
-.segmented button[aria-pressed="true"],
-.segmented button[aria-selected="true"] {
+.segmented button.on {
   background: var(--primary-container);
   color: var(--on-primary-container);
 }

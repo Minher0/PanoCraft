@@ -56,6 +56,38 @@ jobs:
       - run: npm run check && npm run build
         working-directory: ui
 
+  # The real desktop app driven through WebDriver (tauri-driver) under Xvfb.
+  app-e2e:
+    runs-on: ubuntu-24.04
+    needs: [ui]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends hugin-tools enblend ffmpeg python3-numpy python3-pil \
+            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev webkit2gtk-driver xvfb
+      - run: cargo install tauri-driver --locked
+      - run: npm ci
+        working-directory: ui
+      - name: Build app (debug)
+        run: ./ui/node_modules/.bin/tauri build --debug --no-bundle
+      - run: python3 scripts/make_test_data.py testdata
+      - name: Drive the app
+        run: xvfb-run -a -s "-screen 0 1280x860x24" python3 scripts/e2e_app.py testdata/photos out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: app-screenshots
+          path: out/
+
   # Windows installer (NSIS) with the bundled engine.
   windows:
     runs-on: windows-latest

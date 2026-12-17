@@ -109,40 +109,27 @@
   const rotated = $derived(Math.abs(view.yaw) + Math.abs(view.pitch) + Math.abs(view.roll) > 0.01);
 
   // --- crop & completion -----------------------------------------------------
-  let holeCanvas: { data: Uint8ClampedArray; w: number; h: number } | null = null;
-  $effect(() => {
-    const path = shown.path;
-    const img = new Image();
-    img.onload = () => {
-      const w = Math.min(600, img.naturalWidth);
-      const h = Math.max(1, Math.round((img.naturalHeight * w) / img.naturalWidth));
-      const c = document.createElement("canvas");
-      c.width = w;
-      c.height = h;
-      const g = c.getContext("2d", { willReadFrequently: true })!;
-      g.drawImage(img, 0, 0, w, h);
-      holeCanvas = { data: g.getImageData(0, 0, w, h).data, w, h };
-      holeShare = computeHoles(crop);
-    };
-    img.src = fileUrl(path);
+  // coverage mask computed by the engine (reading the preview's pixels from a
+  // <canvas> is blocked: the asset protocol is a different origin)
+  const mask = $derived.by(() => {
+    const bin = atob(preview.mask);
+    const data = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) data[i] = bin.charCodeAt(i);
+    return { data, w: preview.mask_width, h: preview.mask_height };
   });
 
   function computeHoles(r: NRect): number {
-    if (!holeCanvas) return 0;
-    const { data, w, h } = holeCanvas;
-    const x0 = Math.floor(r.x * w), x1 = Math.ceil((r.x + r.w) * w);
-    const y0 = Math.floor(r.y * h), y1 = Math.ceil((r.y + r.h) * h);
+    const { data, w, h } = mask;
+    const x0 = Math.floor(r.x * w), x1 = Math.min(w, Math.ceil((r.x + r.w) * w));
+    const y0 = Math.floor(r.y * h), y1 = Math.min(h, Math.ceil((r.y + r.h) * h));
     let holes = 0, n = 0;
-    for (let y = y0; y < y1; y += 2) for (let x = x0; x < x1; x += 2) {
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
       n++;
-      if (data[(y * w + x) * 4 + 3] < 200) holes++;
+      if (data[y * w + x] < 128) holes++;
     }
     return n ? holes / n : 0;
   }
-  let holeShare = $state(0);
-  $effect(() => {
-    holeShare = computeHoles(crop);
-  });
+  const holeShare = $derived(computeHoles(crop));
   const hasHoles = $derived(holeShare > 0.0005);
 
   let fillOn = $state(false);
@@ -153,7 +140,7 @@
   function setPreset(p: "auto" | "bounds") {
     cropPreset = p;
     crop = p === "auto" ? preview.autocrop : preview.bounds;
-    if (p === "bounds" && holeShare >= 0) fillOn = true;
+    if (p === "bounds") fillOn = true;
     refreshFill();
   }
 
@@ -191,7 +178,9 @@
   async function doExport() {
     const ext = format === "jpeg" ? "jpg" : format === "png" ? "png" : "tif";
     let path = `${baseName}_panorama.${ext}`;
-    if (inTauri) {
+    const testPath = (window as unknown as { __PANOCRAFT_TEST_SAVE__?: string }).__PANOCRAFT_TEST_SAVE__;
+    if (testPath) path = testPath;
+    else if (inTauri) {
       const { save } = await import("@tauri-apps/plugin-dialog");
       const p = await save({ title: "Enregistrer le panorama", defaultPath: path, filters: [{ name: format.toUpperCase(), extensions: [ext] }] });
       if (!p) return;
@@ -267,16 +256,16 @@
 
   <footer>
     <div class="segmented tabs" role="tablist">
-      <button role="tab" aria-selected={tab === "projection"} onclick={() => (tab = "projection")}>Projection</button>
-      <button role="tab" aria-selected={tab === "crop"} onclick={() => { tab = "crop"; refreshFill(); }}>Recadrage</button>
-      <button role="tab" aria-selected={tab === "export"} onclick={() => (tab = "export")}>Exporter</button>
+      <button role="tab" aria-selected={tab === "projection"} class:on={tab === "projection"} onclick={() => (tab = "projection")}>Projection</button>
+      <button role="tab" aria-selected={tab === "crop"} class:on={tab === "crop"} onclick={() => { tab = "crop"; refreshFill(); }}>Recadrage</button>
+      <button role="tab" aria-selected={tab === "export"} class:on={tab === "export"} onclick={() => (tab = "export")}>Exporter</button>
     </div>
 
     <div class="panel">
       {#if tab === "projection"}
         <div class="segmented">
           {#each projections as [id, label]}
-            <button aria-pressed={view.projection === id} disabled={viewBusy} onclick={() => applyView({ ...view, projection: id })}>{label}</button>
+            <button aria-pressed={view.projection === id} class:on={view.projection === id} disabled={viewBusy} onclick={() => applyView({ ...view, projection: id })}>{label}</button>
           {/each}
         </div>
         <div class="group">
@@ -289,9 +278,9 @@
         </div>
       {:else if tab === "crop"}
         <div class="segmented">
-          <button aria-pressed={cropPreset === "auto"} onclick={() => setPreset("auto")}>Sans vide</button>
-          <button aria-pressed={cropPreset === "bounds"} onclick={() => setPreset("bounds")}>Tout le contenu</button>
-          <button aria-pressed={cropPreset === "custom"} disabled>Libre</button>
+          <button aria-pressed={cropPreset === "auto"} class:on={cropPreset === "auto"} onclick={() => setPreset("auto")}>Sans vide</button>
+          <button aria-pressed={cropPreset === "bounds"} class:on={cropPreset === "bounds"} onclick={() => setPreset("bounds")}>Tout le contenu</button>
+          <button aria-pressed={cropPreset === "custom"} class:on={cropPreset === "custom"} disabled>Libre</button>
         </div>
         {#if hasHoles}
           <div class="group fillbox">
@@ -301,8 +290,8 @@
             </label>
             {#if fillOn}
               <div class="segmented small">
-                <button aria-pressed={fillMode === "ai"} disabled={!status?.ai_runtime} onclick={() => { fillMode = "ai"; refreshFill(); }} title={status?.ai_runtime ? "LaMa : reconstruction réaliste" : "Indisponible sur cette installation"}>IA</button>
-                <button aria-pressed={fillMode === "fast"} onclick={() => { fillMode = "fast"; refreshFill(); }} title="Interpolation lisse, instantanée">Rapide</button>
+                <button aria-pressed={fillMode === "ai"} class:on={fillMode === "ai"} disabled={!status?.ai_runtime} onclick={() => { fillMode = "ai"; refreshFill(); }} title={status?.ai_runtime ? "LaMa : reconstruction réaliste" : "Indisponible sur cette installation"}>IA</button>
+                <button aria-pressed={fillMode === "fast"} class:on={fillMode === "fast"} onclick={() => { fillMode = "fast"; refreshFill(); }} title="Interpolation lisse, instantanée">Rapide</button>
               </div>
               {#if fillMode === "ai" && !status?.ai_model}
                 <span class="muted small">Le modèle IA (200 Mo) sera téléchargé une fois.</span>
@@ -317,7 +306,7 @@
       {:else}
         <div class="segmented">
           {#each [["jpeg", "JPEG"], ["png", "PNG"], ["tiff", "TIFF"]] as [id, label]}
-            <button aria-pressed={format === id} onclick={() => (format = id as Format)}>{label}</button>
+            <button aria-pressed={format === id} class:on={format === id} onclick={() => (format = id as Format)}>{label}</button>
           {/each}
         </div>
         {#if format === "jpeg"}

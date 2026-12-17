@@ -57,6 +57,8 @@
 
   onMount(() => {
     let stop: (() => void)[] = [];
+    // automation hook (end-to-end tests drive the real app through WebDriver)
+    (window as unknown as { __panocraftOpen: typeof open }).__panocraftOpen = open;
     api.status().then((s) => (status = s));
     onProgress((e) => {
       if (busy) busy = { ...busy, label: e.label, progress: e.progress };

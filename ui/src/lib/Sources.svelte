@@ -101,7 +101,7 @@
         <div class="field">Objectif</div>
         <div class="presets">
           {#each presets as p}
-            <button class="preset" aria-pressed={preset.id === p.id} onclick={() => (presetId = p.id)}>
+            <button class="preset" aria-pressed={preset.id === p.id} class:on={preset.id === p.id} onclick={() => (presetId = p.id)}>
               <strong>{p.label}</strong>
               <span class="muted">{p.hint}</span>
             </button>
@@ -277,12 +277,12 @@
   .preset:hover {
     background: var(--state-hover);
   }
-  .preset[aria-pressed="true"] {
+  .preset.on {
     border-color: transparent;
     background: var(--primary-container);
     color: var(--on-primary-container);
   }
-  .preset[aria-pressed="true"] span {
+  .preset.on span {
     color: var(--on-primary-container);
     opacity: 0.8;
   }
