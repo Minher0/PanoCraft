@@ -1,0 +1,463 @@
+//! A panorama project: from source files to an exported panorama.
+//!
+//! ```text
+//! Project::create(files)        photos, or one video
+//!   .prepare(engine, …)         copies with ASCII names / video frame selection, proxies
+//!   .align(engine, …)           Hugin pipeline → aligned.pto
+//!   .set_view(engine, view)     projection + rotation → current pto
+//!   .preview(engine, width)     fast render on proxies + automatic crop
+//!   .export(engine, options)    full resolution render, completion, file
+//! ```
+
+use crate::align::{self, proj, AlignOptions, LensType, PanoInfo};
+use crate::crop::{self, NRect};
+use crate::engine::Engine;
+use crate::export::{self, Format, GPano};
+use crate::fill::{self, FillOptions, Inpainter};
+use crate::imageops;
+use crate::job::JobCtx;
+use crate::pto::{CropLrtb, Pto};
+use crate::render::{self, Blender, RenderJob};
+use crate::video::{self, SelectOptions, TimeRange, VideoInfo};
+use anyhow::{anyhow, bail, Context, Result};
+use image::{DynamicImage, RgbaImage};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+pub const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "tif", "tiff"];
+
+pub fn is_image(p: &Path) -> bool {
+    p.extension().map(|e| IMAGE_EXTS.contains(&e.to_string_lossy().to_lowercase().as_str())).unwrap_or(false)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Source {
+    Photos { files: Vec<PathBuf> },
+    Video { file: PathBuf, info: VideoInfo },
+}
+
+/// Settings of the stitching step (all optional for the user).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StitchSettings {
+    pub lens: LensType,
+    /// Horizontal field of view of the source images; `None` = EXIF / camera default.
+    pub hfov: Option<f64>,
+    /// Video only.
+    pub range: TimeRange,
+    pub video_step: f32,
+    pub max_frames: usize,
+}
+
+impl Default for StitchSettings {
+    fn default() -> Self {
+        StitchSettings { lens: LensType::Rectilinear, hfov: None, range: TimeRange::default(), video_step: 0.4, max_frames: 80 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Projection {
+    #[default]
+    Auto,
+    Rectilinear,
+    Cylindrical,
+    Spherical,
+    Panini,
+    Mercator,
+    Fisheye,
+    LittlePlanet,
+}
+
+impl Projection {
+    fn hugin(self) -> Option<i32> {
+        Some(match self {
+            Projection::Auto => return None,
+            Projection::Rectilinear => proj::RECTILINEAR,
+            Projection::Cylindrical => proj::CYLINDRICAL,
+            Projection::Spherical => proj::EQUIRECTANGULAR,
+            Projection::Panini => proj::PANINI,
+            Projection::Mercator => proj::MERCATOR,
+            Projection::Fisheye => proj::FISHEYE,
+            Projection::LittlePlanet => proj::STEREOGRAPHIC,
+        })
+    }
+}
+
+/// How the panorama is presented: projection and orientation (degrees, applied to the aligned panorama).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct View {
+    pub projection: Projection,
+    pub yaw: f64,
+    pub pitch: f64,
+    pub roll: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Preview {
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    /// Largest rectangle without empty pixels.
+    pub autocrop: NRect,
+    /// Bounding box of the image content.
+    pub bounds: NRect,
+    /// Share of the canvas covered by images.
+    pub coverage: f32,
+    pub info: PanoInfo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FillMode {
+    /// Leave empty areas transparent (PNG/TIFF) or black (JPEG).
+    #[default]
+    None,
+    /// Smooth interpolation, instantaneous.
+    Fast,
+    /// LaMa inpainting.
+    Ai,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportOptions {
+    pub path: PathBuf,
+    pub format: Format,
+    pub jpeg_quality: u8,
+    /// Output size relative to the optimal (100 %) size.
+    pub scale: f64,
+    pub crop: NRect,
+    pub fill: FillMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportResult {
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub filled_pixels: usize,
+}
+
+/// Root of PanoCraft's working files (`%LOCALAPPDATA%\PanoCraft\work` on Windows).
+pub fn work_root() -> PathBuf {
+    dirs::cache_dir().or_else(dirs::data_local_dir).unwrap_or_else(std::env::temp_dir).join("PanoCraft").join("work")
+}
+
+/// Removes working folders older than `days`.
+pub fn cleanup_old_projects(days: u64) {
+    let Ok(rd) = std::fs::read_dir(work_root()) else { return };
+    let limit = std::time::Duration::from_secs(days * 86_400);
+    for e in rd.flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map_or(false, |d| d > limit);
+        if old {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+pub const PROXY_EDGE: u32 = 1280;
+
+pub struct Project {
+    pub dir: PathBuf,
+    pub source: Source,
+    /// Working copies (ASCII paths) or extracted frames, in order.
+    pub images: Vec<PathBuf>,
+    proxies: Vec<(String, f64)>,
+    pub aligned: Option<PathBuf>,
+    pub view: View,
+    current: Option<PathBuf>,
+    pub info: Option<PanoInfo>,
+    revision: AtomicUsize,
+}
+
+impl Project {
+    /// Creates a project from dropped files: one video, or several photos.
+    pub fn create(engine: &Engine, files: &[PathBuf]) -> Result<Project> {
+        let videos: Vec<&PathBuf> = files.iter().filter(|p| video::is_video(p)).collect();
+        let source = if let Some(v) = videos.first() {
+            if files.len() > 1 {
+                bail!("Choisissez soit une vidéo, soit des photos (pas les deux).");
+            }
+            let info = video::probe(engine, v)?;
+            Source::Video { file: (*v).clone(), info }
+        } else {
+            let mut photos: Vec<PathBuf> = files.iter().filter(|p| is_image(p)).cloned().collect();
+            if photos.len() < 2 {
+                bail!("Ajoutez au moins deux photos (JPEG, PNG ou TIFF) ou une vidéo.");
+            }
+            photos.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+            Source::Photos { files: photos }
+        };
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let dir = work_root().join(format!("p{stamp}-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir).with_context(|| format!("création de {}", dir.display()))?;
+        Ok(Project { dir, source, images: vec![], proxies: vec![], aligned: None, view: View::default(), current: None, info: None, revision: AtomicUsize::new(0) })
+    }
+
+    fn rev(&self) -> usize {
+        self.revision.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Copies photos to ASCII paths (Hugin tools choke on some Unicode paths on
+    /// Windows) or extracts the best video frames, then builds proxies.
+    pub fn prepare(&mut self, engine: &Engine, settings: &StitchSettings, ctx: &JobCtx) -> Result<()> {
+        let src_dir = self.dir.join("src");
+        let _ = std::fs::remove_dir_all(&src_dir);
+        std::fs::create_dir_all(&src_dir)?;
+        self.images = match &self.source {
+            Source::Photos { files } => {
+                let n = files.len();
+                files
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| {
+                        ctx.check()?;
+                        ctx.report("prepare", "Préparation des photos…", i as f32 / n as f32 * 0.5);
+                        let ext = f.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "jpg".into());
+                        let dst = src_dir.join(format!("img_{i:04}.{ext}"));
+                        if std::fs::hard_link(f, &dst).is_err() {
+                            std::fs::copy(f, &dst).with_context(|| format!("copie de {}", f.display()))?;
+                        }
+                        Ok(dst)
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            }
+            Source::Video { file, info } => {
+                let stats = video::analyze(engine, file, info, settings.range, &ctx.sub(0.0, 0.6))?;
+                let sel = video::select(&stats, SelectOptions { step: settings.video_step, max_frames: settings.max_frames })?;
+                video::extract(engine, file, settings.range, &sel, &src_dir, &ctx.sub(0.6, 0.9))?
+            }
+        };
+        // proxies for fast previews
+        let proxy_dir = self.dir.join("proxy");
+        std::fs::create_dir_all(&proxy_dir)?;
+        let done = AtomicUsize::new(0);
+        let n = self.images.len();
+        let base = if matches!(self.source, Source::Video { .. }) { 0.9 } else { 0.5 };
+        self.proxies = self
+            .images
+            .par_iter()
+            .enumerate()
+            .map(|(i, img)| -> Result<(String, f64)> {
+                let dst = proxy_dir.join(format!("prx_{i:04}.jpg"));
+                let s = imageops::make_proxy(img, &dst, PROXY_EDGE)?;
+                let k = done.fetch_add(1, Ordering::Relaxed) + 1;
+                ctx.report("prepare", "Préparation des aperçus…", base + (1.0 - base) * k as f32 / n as f32);
+                Ok(if s < 1.0 { (dst.to_string_lossy().into_owned(), s) } else { (img.to_string_lossy().into_owned(), 1.0) })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ctx.check()
+    }
+
+    pub fn align(&mut self, engine: &Engine, settings: &StitchSettings, ctx: &JobCtx) -> Result<PanoInfo> {
+        if self.images.is_empty() {
+            bail!("projet non préparé");
+        }
+        let (sequential, hfov) = match &self.source {
+            Source::Photos { .. } => (false, settings.hfov),
+            Source::Video { info, .. } => {
+                let long_side = settings.hfov.unwrap_or(match settings.lens {
+                    LensType::Rectilinear => video::PHONE_VIDEO_HFOV,
+                    LensType::Fisheye => 120.0,
+                });
+                (true, Some(video::hfov_for(info, long_side)))
+            }
+        };
+        let opts = AlignOptions { sequential, lens: settings.lens, hfov, celeste: true };
+        let (pto, info) = align::align(engine, &self.dir.join("align"), &self.images, &opts, ctx)?;
+        self.aligned = Some(pto.clone());
+        self.current = Some(pto);
+        self.view = View::default();
+        self.info = Some(info.clone());
+        Ok(info)
+    }
+
+    pub fn current_pto(&self) -> Result<Pto> {
+        Pto::load(self.current.as_ref().ok_or_else(|| anyhow!("panorama non assemblé"))?)
+    }
+
+    /// Path of the current Hugin project (for "Open in Hugin").
+    pub fn current_pto_path(&self) -> Option<&Path> {
+        self.current.as_deref()
+    }
+
+    /// Applies a projection/orientation to the aligned panorama.
+    pub fn set_view(&mut self, engine: &Engine, view: View, ctx: &JobCtx) -> Result<PanoInfo> {
+        let aligned = self.aligned.clone().ok_or_else(|| anyhow!("panorama non assemblé"))?;
+        let base = align::info_of(&Pto::load(&aligned)?)?;
+        let dir = self.dir.join("align");
+        let r = self.rev();
+        let mut a: Vec<String> = vec![];
+        let target = view.projection.hugin();
+        if view.projection == Projection::Rectilinear && base.hfov > 150.0 {
+            bail!("Ce panorama est trop large ({:.0}°) pour la projection plane : choisissez Cylindrique ou Panini.", base.hfov);
+        }
+        if let Some(p) = target {
+            a.push(format!("--projection={p}"));
+        }
+        let (mut y, mut p, rr) = (view.yaw, view.pitch, view.roll);
+        if view.projection == Projection::LittlePlanet {
+            p += 90.0;
+        }
+        if y.abs() > 1e-6 || p.abs() > 1e-6 || rr.abs() > 1e-6 {
+            y = (y + 180.0).rem_euclid(360.0) - 180.0;
+            a.push(format!("--rotate={y:.4},{p:.4},{rr:.4}"));
+        }
+        if a.is_empty() {
+            self.current = Some(aligned.clone());
+        } else {
+            if view.projection == Projection::LittlePlanet {
+                a.push("--fov=270x270".into());
+            } else if !(base.is360 && matches!(view.projection, Projection::Auto | Projection::Spherical | Projection::Cylindrical)) {
+                a.push("--fov=AUTO".into());
+            }
+            a.push("--canvas=AUTO".into());
+            let out = dir.join(format!("view_{r}.pto"));
+            a.push("-o".into());
+            a.push(out.to_string_lossy().into_owned());
+            a.push(aligned.to_string_lossy().into_owned());
+            engine.run("pano_modify", &a, &dir, ctx, &mut |_| {})?;
+            let mut pto = Pto::load(&out)?;
+            pto.set_crop(None);
+            pto.save(&out)?;
+            let snapped = if view.projection == Projection::LittlePlanet { out } else { align::snap_360(engine, &dir, &out, ctx)? };
+            // a rectilinear view of a wide scene can explode: cap it
+            let mut pto = Pto::load(&snapped)?;
+            if pto.projection() == proj::RECTILINEAR && pto.hfov() > 140.0 {
+                let capped = dir.join(format!("view_{r}_cap.pto"));
+                engine.run("pano_modify", &["--fov=140".to_string(), "--canvas=AUTO".into(), "-o".into(), capped.to_string_lossy().into_owned(), snapped.to_string_lossy().into_owned()], &dir, ctx, &mut |_| {})?;
+                pto = Pto::load(&capped)?;
+            }
+            // keep outputs reasonable (huge canvases come from extreme projections)
+            let (w, h) = pto.canvas();
+            let max_px = 600_000_000u64;
+            if (w as u64) * (h as u64) > max_px {
+                let s = ((max_px as f64) / (w as f64 * h as f64)).sqrt();
+                pto.set_canvas((w as f64 * s) as u32, (h as f64 * s) as u32);
+            }
+            let path = dir.join(format!("view_{r}_final.pto"));
+            pto.save(&path)?;
+            self.current = Some(path);
+        }
+        // keep the connectivity information of the aligned project
+        let mut info = align::info_of(&self.current_pto()?)?;
+        info.used_images = base.used_images;
+        info.unconnected_images = base.unconnected_images;
+        self.view = view;
+        self.info = Some(info.clone());
+        Ok(info)
+    }
+
+    fn used_images(&self) -> Vec<usize> {
+        self.info.as_ref().map(|i| i.used_images.clone()).unwrap_or_default()
+    }
+
+    /// Renders a quick preview (proxies, verdandi) about `max_width` wide.
+    pub fn preview(&self, engine: &Engine, max_width: u32, ctx: &JobCtx) -> Result<Preview> {
+        let info = self.info.clone().ok_or_else(|| anyhow!("panorama non assemblé"))?;
+        let mut pto = self.current_pto()?.with_proxies(&self.proxies);
+        let (w, h) = pto.canvas();
+        let s = (max_width as f64 / w.max(1) as f64).min(1.0);
+        let (pw, ph) = (((w as f64 * s).round() as u32).max(16), ((h as f64 * s).round() as u32).max(16));
+        pto.set_canvas(pw, ph);
+        pto.set_crop(None);
+        let dir = self.dir.join("preview");
+        let canvas = render::render(engine, &RenderJob { pto: &pto, images: &self.used_images(), blender: Blender::Fast, wrap: info.is360, dir: &dir }, ctx)?;
+        let img = canvas.to_rgba8();
+        let mask = imageops::valid_mask(&img, 255);
+        let coverage = mask.iter().filter(|&&b| b).count() as f32 / mask.len().max(1) as f32;
+        let full = crop::PxRect { x: 0, y: 0, w: pw, h: ph };
+        // inset a little (the mask comes from a low resolution render), unless nothing is missing
+        let auto = crop::largest_valid_rect(&mask, pw, ph).map(|r| if r == full { r } else { crop::inset(r, 1) }).unwrap_or(full);
+        let bounds = crop::content_bounds(&mask, pw, ph).unwrap_or(crop::PxRect { x: 0, y: 0, w: pw, h: ph });
+        let path = dir.join(format!("preview_{}.png", self.rev()));
+        img.save(&path)?;
+        Ok(Preview { path, width: pw, height: ph, autocrop: NRect::from_px(auto, pw, ph), bounds: NRect::from_px(bounds, pw, ph), coverage, info })
+    }
+
+    /// Completes the empty areas of a preview inside `crop`; returns the PNG of the cropped result.
+    pub fn preview_fill(&self, preview: &Preview, crop: NRect, inpainter: Option<&mut dyn Inpainter>, ctx: &JobCtx) -> Result<PathBuf> {
+        let img = image::open(&preview.path)?.to_rgba8();
+        let r = crop.to_px(img.width(), img.height());
+        let mut sub = image::imageops::crop_imm(&img, r.x, r.y, r.w, r.h).to_image();
+        let info = &preview.info;
+        let opts = FillOptions { wrap: info.is360 && crop.is_full_width(), full_sphere: info.full_sphere && crop.is_full_width() && crop.h >= 0.999, work_size: 512 };
+        fill::fill(&mut sub, inpainter, opts, ctx)?;
+        let path = self.dir.join("preview").join(format!("fill_{}.png", self.rev()));
+        sub.save(&path)?;
+        Ok(path)
+    }
+
+    /// Optimal (100 %) output size of the current view.
+    pub fn full_size(&self) -> Result<(u32, u32)> {
+        Ok(self.current_pto()?.canvas())
+    }
+
+    /// Renders at full quality, completes empty areas if asked, writes the file.
+    pub fn export(&self, engine: &Engine, opts: &ExportOptions, inpainter: Option<&mut dyn Inpainter>, ctx: &JobCtx) -> Result<ExportResult> {
+        let info = self.info.clone().ok_or_else(|| anyhow!("panorama non assemblé"))?;
+        let mut pto = self.current_pto()?;
+        let (w, h) = pto.canvas();
+        let s = opts.scale.clamp(0.05, 1.0);
+        let (cw, ch) = (((w as f64) * s).round().max(16.0) as u32, ((h as f64) * s).round().max(16.0) as u32);
+        pto.set_canvas(cw, ch);
+        let r = opts.crop.to_px(cw, ch);
+        let full = r.x == 0 && r.y == 0 && r.w == cw && r.h == ch;
+        pto.set_crop(if full { None } else { Some(CropLrtb { left: r.x as i64, right: (r.x + r.w) as i64, top: r.y as i64, bottom: (r.y + r.h) as i64 }) });
+        let full_width = opts.crop.is_full_width();
+        let wrap = info.is360 && full_width;
+        let has_fill = opts.fill != FillMode::None;
+        let canvas = render::render(
+            engine,
+            &RenderJob { pto: &pto, images: &self.used_images(), blender: Blender::Quality, wrap, dir: &self.dir.join("export") },
+            &ctx.sub(0.0, if has_fill { 0.7 } else { 0.9 }),
+        )?;
+        let mut img = canvas.img;
+        let mut filled = 0;
+        if has_fill {
+            let fopts = FillOptions { wrap, full_sphere: info.full_sphere && full_width && r.h == ch, work_size: 1024 };
+            let fctx = ctx.sub(0.7, 0.9);
+            let inp = if opts.fill == FillMode::Ai { inpainter } else { None };
+            img = match img {
+                DynamicImage::ImageRgba16(mut img16) => {
+                    let mut rgba8: RgbaImage = DynamicImage::ImageRgba16(img16.clone()).to_rgba8();
+                    let holes: Vec<bool> = rgba8.pixels().map(|p| p[3] < 250).collect();
+                    filled = fill::fill(&mut rgba8, inp, fopts, &fctx)?;
+                    // write the completed pixels back at 16 bits
+                    for (i, (p16, p8)) in img16.pixels_mut().zip(rgba8.pixels()).enumerate() {
+                        if holes[i] || p16[3] < 65535 {
+                            for k in 0..3 {
+                                p16[k] = p8[k] as u16 * 257;
+                            }
+                            p16[3] = 65535;
+                        }
+                    }
+                    DynamicImage::ImageRgba16(img16)
+                }
+                other => {
+                    let mut rgba8 = other.to_rgba8();
+                    filled = fill::fill(&mut rgba8, inp, fopts, &fctx)?;
+                    DynamicImage::ImageRgba8(rgba8)
+                }
+            };
+        }
+        ctx.report("export", "Enregistrement…", 0.92);
+        let gpano = (info.projection == proj::EQUIRECTANGULAR && info.is360 && full_width).then(|| {
+            // the canvas is centred on the horizon: place it on the full 2:1 sphere
+            let full_h = cw / 2;
+            let top = ((full_h as i64 - ch as i64) / 2).max(0) as u32 + r.y;
+            GPano { full_width: cw, full_height: full_h, left: r.x, top, width: r.w, height: r.h }
+        });
+        export::save(&img, &opts.path, opts.format, opts.jpeg_quality, gpano)?;
+        ctx.report("export", "Panorama enregistré", 1.0);
+        Ok(ExportResult { path: opts.path.clone(), width: img.width(), height: img.height(), filled_pixels: filled })
+    }
+
+    /// Deletes the working folder.
+    pub fn discard(self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}

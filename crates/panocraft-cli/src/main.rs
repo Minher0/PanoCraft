@@ -1,0 +1,162 @@
+//! `panocraft-cli stitch photos/*.jpg -o pano.jpg` — the whole PanoCraft
+//! pipeline without the UI.
+
+use anyhow::{anyhow, bail, Context, Result};
+use panocore::crop::NRect;
+use panocore::engine::Engine;
+use panocore::export::Format;
+use panocore::job::JobCtx;
+use panocore::project::{ExportOptions, FillMode, Project, StitchSettings, View};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+const USAGE: &str = "Usage:
+  panocraft-cli stitch <photos…|video> -o <sortie.jpg|png|tif> [options]
+  panocraft-cli check
+
+Options de stitch :
+  --projection auto|rectilinear|cylindrical|spherical|panini|mercator|fisheye|little_planet
+  --rotate Y,P,R        rotation en degrés (lacet, tangage, roulis)
+  --crop auto|all       auto = plus grand rectangle sans vide (défaut), all = tout le contenu
+  --fill none|fast|ai   complétion des zones vides (défaut : none)
+  --scale 0.5           taille de sortie (1 = 100 %)
+  --quality 92          qualité JPEG
+  --lens rectilinear|fisheye   --hfov 65
+  --start 1.5 --end 8   (vidéo) plage en secondes
+  --step 0.4            (vidéo) déplacement entre images, en fraction d'image
+  --preview out.png     enregistre aussi l'aperçu rapide
+  --keep                conserve le dossier de travail";
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("erreur : {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let engine = Engine::discover();
+    match args.first().map(String::as_str) {
+        Some("check") => {
+            for s in engine.status() {
+                println!("{:14} {}", s.name, if s.found { "ok" } else { "MANQUANT" });
+            }
+            Ok(())
+        }
+        Some("stitch") => stitch(&engine, &args[1..]),
+        _ => {
+            println!("{USAGE}");
+            Ok(())
+        }
+    }
+}
+
+fn parse<T: std::str::FromStr>(v: Option<&String>, name: &str) -> Result<T> {
+    v.ok_or_else(|| anyhow!("valeur manquante pour {name}"))?.parse().map_err(|_| anyhow!("valeur invalide pour {name}"))
+}
+
+fn enum_arg<T: serde::de::DeserializeOwned>(v: Option<&String>, name: &str) -> Result<T> {
+    let v = v.ok_or_else(|| anyhow!("valeur manquante pour {name}"))?;
+    serde_json::from_value(serde_json::Value::String(v.clone())).map_err(|_| anyhow!("valeur invalide pour {name} : {v}"))
+}
+
+fn stitch(engine: &Engine, args: &[String]) -> Result<()> {
+    let mut inputs = Vec::new();
+    let mut out: Option<PathBuf> = None;
+    let mut settings = StitchSettings::default();
+    let mut view = View::default();
+    let mut crop_all = false;
+    let mut fill = FillMode::None;
+    let mut scale = 1.0;
+    let mut quality = 92u8;
+    let mut preview_out: Option<PathBuf> = None;
+    let mut keep = false;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-o" | "--output" => out = Some(PathBuf::from(it.next().ok_or_else(|| anyhow!("-o sans fichier"))?)),
+            "--projection" => view.projection = enum_arg(it.next(), a)?,
+            "--rotate" => {
+                let v: Vec<f64> = it.next().ok_or_else(|| anyhow!("--rotate Y,P,R"))?.split(',').map(|x| x.trim().parse().unwrap_or(0.0)).collect();
+                view.yaw = *v.first().unwrap_or(&0.0);
+                view.pitch = *v.get(1).unwrap_or(&0.0);
+                view.roll = *v.get(2).unwrap_or(&0.0);
+            }
+            "--crop" => crop_all = it.next().map(|v| v == "all").unwrap_or(false),
+            "--fill" => fill = enum_arg(it.next(), a)?,
+            "--scale" => scale = parse(it.next(), a)?,
+            "--quality" => quality = parse(it.next(), a)?,
+            "--lens" => settings.lens = enum_arg(it.next(), a)?,
+            "--hfov" => settings.hfov = Some(parse(it.next(), a)?),
+            "--start" => settings.range.start = Some(parse(it.next(), a)?),
+            "--end" => settings.range.end = Some(parse(it.next(), a)?),
+            "--step" => settings.video_step = parse(it.next(), a)?,
+            "--preview" => preview_out = Some(PathBuf::from(it.next().ok_or_else(|| anyhow!("--preview sans fichier"))?)),
+            "--keep" => keep = true,
+            s if s.starts_with('-') => bail!("option inconnue : {s}\n\n{USAGE}"),
+            s => inputs.push(PathBuf::from(s)),
+        }
+    }
+    let out = out.ok_or_else(|| anyhow!("précisez le fichier de sortie avec -o"))?;
+    let format = Format::from_path(&out).ok_or_else(|| anyhow!("extension de sortie non gérée (jpg, png, tif)"))?;
+    engine.ensure_ready()?;
+
+    let t0 = Instant::now();
+    let last = Arc::new(Mutex::new((String::new(), -1i32)));
+    let ctx = JobCtx::new(Arc::new(AtomicBool::new(false)), move |e| {
+        let mut l = last.lock().unwrap();
+        let pct = (e.progress * 100.0) as i32;
+        if l.0 != e.label || pct >= l.1 + 5 {
+            eprintln!("[{:6.1}s] {:3}%  {}", t0.elapsed().as_secs_f32(), pct, e.label);
+            *l = (e.label.clone(), pct);
+        }
+    });
+
+    #[cfg(feature = "ai")]
+    let mut lama = if fill == FillMode::Ai {
+        let ort = engine.onnxruntime.clone().ok_or_else(|| anyhow!("ONNX Runtime introuvable (définissez ORT_DYLIB_PATH)"))?;
+        let model = panocore::lama::download_model(&ctx)?;
+        let l = panocore::lama::Lama::load(&ort, &model).context("chargement de LaMa")?;
+        eprintln!("LaMa sur {}", l.device);
+        Some(l)
+    } else {
+        None
+    };
+    #[cfg(feature = "ai")]
+    let inp: Option<&mut dyn panocore::fill::Inpainter> = lama.as_mut().map(|l| l as &mut dyn panocore::fill::Inpainter);
+    #[cfg(not(feature = "ai"))]
+    let inp: Option<&mut dyn panocore::fill::Inpainter> = None;
+    if fill == FillMode::Ai && inp.is_none() {
+        bail!("complétion IA indisponible dans cette version");
+    }
+
+    let mut project = Project::create(engine, &inputs)?;
+    eprintln!("dossier de travail : {}", project.dir.display());
+    project.prepare(engine, &settings, &ctx.sub(0.0, 0.15))?;
+    eprintln!("{} images", project.images.len());
+    let info = project.align(engine, &settings, &ctx.sub(0.15, 0.6))?;
+    eprintln!(
+        "aligné : projection {} · {:.0}°×{:.0}° · {}×{} · 360°={} sphère={} · {} points · non reliées : {:?}",
+        info.projection, info.hfov, info.vfov, info.width, info.height, info.is360, info.full_sphere, info.control_points, info.unconnected_images
+    );
+    if view != View::default() {
+        let i = project.set_view(engine, view, &ctx.sub(0.6, 0.62))?;
+        eprintln!("vue : projection {} · {:.0}°×{:.0}° · {}×{}", i.projection, i.hfov, i.vfov, i.width, i.height);
+    }
+    let preview = project.preview(engine, 2000, &ctx.sub(0.62, 0.7))?;
+    eprintln!("aperçu {}×{} · couverture {:.1} % · recadrage auto {:?}", preview.width, preview.height, preview.coverage * 100.0, preview.autocrop);
+    if let Some(p) = &preview_out {
+        std::fs::copy(&preview.path, p)?;
+    }
+    let crop = if crop_all || fill != FillMode::None { if fill != FillMode::None { preview.bounds } else { NRect::FULL } } else { preview.autocrop };
+
+    let res = project.export(engine, &ExportOptions { path: out.clone(), format, jpeg_quality: quality, scale, crop, fill }, inp, &ctx.sub(0.7, 1.0))?;
+    eprintln!("✔ {} ({}×{}, {} pixels complétés) en {:.1}s", res.path.display(), res.width, res.height, res.filled_pixels, t0.elapsed().as_secs_f32());
+    if !keep {
+        project.discard();
+    }
+    Ok(())
+}

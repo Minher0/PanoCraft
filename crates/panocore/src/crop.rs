@@ -1,0 +1,121 @@
+//! Automatic cropping: largest rectangle without empty pixels, content bounds.
+
+use serde::{Deserialize, Serialize};
+
+/// Rectangle in normalised canvas coordinates (0..1), so it survives canvas resizes.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl NRect {
+    pub const FULL: NRect = NRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 };
+
+    pub fn from_px(r: PxRect, cw: u32, ch: u32) -> NRect {
+        NRect { x: r.x as f64 / cw as f64, y: r.y as f64 / ch as f64, w: r.w as f64 / cw as f64, h: r.h as f64 / ch as f64 }
+    }
+
+    /// Pixel rectangle on a canvas of the given size (clamped, at least 1×1).
+    pub fn to_px(&self, cw: u32, ch: u32) -> PxRect {
+        let x0 = (self.x.clamp(0.0, 1.0) * cw as f64).round() as u32;
+        let y0 = (self.y.clamp(0.0, 1.0) * ch as f64).round() as u32;
+        let x1 = ((self.x + self.w).clamp(0.0, 1.0) * cw as f64).round() as u32;
+        let y1 = ((self.y + self.h).clamp(0.0, 1.0) * ch as f64).round() as u32;
+        PxRect { x: x0.min(cw - 1), y: y0.min(ch - 1), w: x1.saturating_sub(x0).max(1), h: y1.saturating_sub(y0).max(1) }
+    }
+
+    pub fn is_full_width(&self) -> bool {
+        self.x <= 1e-3 && self.x + self.w >= 1.0 - 1e-3
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PxRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Largest axis-aligned rectangle made only of valid pixels (maximal-rectangle
+/// algorithm over column histograms, O(w·h)).
+pub fn largest_valid_rect(mask: &[bool], w: u32, h: u32) -> Option<PxRect> {
+    let (w, h) = (w as usize, h as usize);
+    let mut heights = vec![0usize; w];
+    let mut best: Option<(usize, PxRect)> = None;
+    let mut stack: Vec<usize> = Vec::with_capacity(w + 1);
+    for y in 0..h {
+        for x in 0..w {
+            heights[x] = if mask[y * w + x] { heights[x] + 1 } else { 0 };
+        }
+        stack.clear();
+        for x in 0..=w {
+            let cur = if x < w { heights[x] } else { 0 };
+            while let Some(&top) = stack.last() {
+                if heights[top] < cur {
+                    break;
+                }
+                stack.pop();
+                let hh = heights[top];
+                let left = stack.last().map(|&l| l + 1).unwrap_or(0);
+                let width = x - left;
+                let area = hh * width;
+                if hh > 0 && best.as_ref().map_or(true, |(a, _)| area > *a) {
+                    best = Some((area, PxRect { x: left as u32, y: (y + 1 - hh) as u32, w: width as u32, h: hh as u32 }));
+                }
+            }
+            stack.push(x);
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// Bounding box of all valid pixels.
+pub fn content_bounds(mask: &[bool], w: u32, h: u32) -> Option<PxRect> {
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+    for y in 0..h {
+        for x in 0..w {
+            if mask[(y * w + x) as usize] {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    (x0 != u32::MAX).then(|| PxRect { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 })
+}
+
+/// Shrinks a rectangle by `px` on each side (safety margin when the mask came
+/// from a low resolution preview).
+pub fn inset(r: PxRect, px: u32) -> PxRect {
+    if r.w <= 2 * px + 1 || r.h <= 2 * px + 1 {
+        return r;
+    }
+    PxRect { x: r.x + px, y: r.y + px, w: r.w - 2 * px, h: r.h - 2 * px }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_largest_rect() {
+        // 8x6 mask with a hole in the top-left and a notch bottom-right
+        let rows = ["..######", ".#######", "########", "########", "#######.", "######.."];
+        let mask: Vec<bool> = rows.iter().flat_map(|r| r.chars().map(|c| c == '#')).collect();
+        let r = largest_valid_rect(&mask, 8, 6).unwrap();
+        assert_eq!((r.x, r.y, r.w, r.h), (2, 0, 5, 5), "{r:?}");
+        let b = content_bounds(&mask, 8, 6).unwrap();
+        assert_eq!(b, PxRect { x: 0, y: 0, w: 8, h: 6 });
+    }
+
+    #[test]
+    fn nrect_roundtrip() {
+        let r = PxRect { x: 10, y: 20, w: 300, h: 100 };
+        assert_eq!(NRect::from_px(r, 1000, 500).to_px(1000, 500), r);
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "panocraft-cli"
+description = "Command line front-end of PanoCraft (used for testing and batch work)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "panocraft-cli"
+path = "src/main.rs"
+
+[features]
+default = ["ai"]
+ai = ["panocore/ai"]
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+panocore = { path = "../panocore", default-features = false }

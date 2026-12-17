@@ -1,0 +1,8 @@
+/target
+/engine
+/testdata
+node_modules/
+/ui/dist
+/src-tauri/gen
+*.part
+.DS_Store

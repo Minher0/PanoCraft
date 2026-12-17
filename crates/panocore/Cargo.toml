@@ -1,0 +1,27 @@
+[package]
+name = "panocore"
+description = "PanoCraft core: drives Hugin to build panoramas from photos and videos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["ai"]
+# AI edge completion (LaMa) through ONNX Runtime, loaded dynamically at run time.
+ai = ["dep:ort", "dep:ureq", "dep:sha2"]
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "rayon"] }
+rayon = "1.10"
+rustfft = "6.2"
+tiff = "0.11"
+dirs = "6"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-22"], optional = true }
+ureq = { version = "3", optional = true }
+sha2 = { version = "0.10", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-22", "directml"], optional = true }
