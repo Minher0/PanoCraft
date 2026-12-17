@@ -8,7 +8,9 @@ Renders a procedural 360° scene (sky, city skyline, ground) and produces:
 Only needs numpy + Pillow. Deterministic (fixed seed).
 
     python scripts/make_test_data.py testdata
+    python scripts/make_test_data.py testdata --hard   # irregular video sweeps only
 """
+import json
 import math
 import os
 import shutil
@@ -137,9 +139,68 @@ def exif_for(hfov, w):
     return exif
 
 
-def main(out):
+# Hand-held sweeps that are NOT regular: (time s, yaw°, pitch°) keyframes, linear in between.
+HARD_VIDEOS = {
+    # right, pause, back left, fast right, slow right
+    "zigzag": [(0, 0, 0), (3, 120, 2), (4, 120, 2), (6, 60, -2), (7, 140, 1), (10, 200, 0)],
+    # start in the middle, go right, then all the way left past the start
+    "reverse": [(0, 0, 0), (3, 100, 3), (3.5, 100, 3), (8.5, -100, -2), (9, -100, -2)],
+    # serpentine: horizon row to the right, tilt up, row back to the left, tilt down
+    "rows": [(0, -90, 0), (5, 90, 0), (6, 90, 35), (11, -90, 35), (12.5, -90, -30), (14, 0, -30)],
+    # irregular speed with a whip pan (motion blur) and a pause
+    "jerky": [(0, 0, 0), (2, 40, 1), (2.5, 130, -1), (4.5, 180, 2), (5.5, 180, 2), (7, 230, 0)],
+}
+
+
+def keyframe(kf, t):
+    for (t0, y0, p0), (t1, y1, p1) in zip(kf, kf[1:]):
+        if t <= t1:
+            u = 0.0 if t1 == t0 else (t - t0) / (t1 - t0)
+            return y0 + (y1 - y0) * u, p0 + (p1 - p0) * u
+    return kf[-1][1], kf[-1][2]
+
+
+def make_hard_videos(scene, out):
+    """Irregular sweeps + the angular extent they cover (hard.json)."""
+    os.makedirs(os.path.join(out, "video"), exist_ok=True)
+    vw, vh, vfov, fps = 960, 540, 65.0, 30
+    v_vfov = math.degrees(2 * math.atan(math.tan(math.radians(vfov) / 2) * vh / vw))
+    expected = {}
+    for name, kf in HARD_VIDEOS.items():
+        n = int(kf[-1][0] * fps)
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{vw}x{vh}", "-r", str(fps), "-i", "-",
+               *video_codec_args(), os.path.join(out, "video", f"{name}.mp4")]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        yaws, pitches = [], []
+        for k in range(n):
+            t = k / fps
+            y, p = keyframe(kf, t)
+            y2, p2 = keyframe(kf, t + 0.5 / fps)
+            r = 0.8 * math.sin(k / 11.0)
+            if abs(y2 - y) > 1.5:  # fast: motion blur over the shutter time
+                img = np.mean([render_view(scene, y + (y2 - y) * s, p + (p2 - p) * s, r, vfov, vw, vh).astype(np.float32) for s in (0, 0.5, 1)], axis=0).astype(np.uint8)
+            else:
+                img = render_view(scene, y, p + 1.2 * math.sin(k / 7.0), r, vfov, vw, vh)
+            yaws.append(y)
+            pitches.append(p)
+            proc.stdin.write(img.tobytes())
+        proc.stdin.close()
+        proc.wait()
+        expected[name] = {
+            "hfov": round(max(yaws) - min(yaws) + vfov, 1),
+            "vfov": round(max(pitches) - min(pitches) + v_vfov, 1),
+        }
+        print(f"   video/{name}.mp4  ~{expected[name]['hfov']}° × {expected[name]['vfov']}°")
+    with open(os.path.join(out, "video", "hard.json"), "w") as f:
+        json.dump(expected, f, indent=1)
+
+
+def main(out, hard=False):
     print("rendering scene…")
     scene = make_scene()
+    if hard:
+        make_hard_videos(scene, out)
+        return
     os.makedirs(os.path.join(out, "photos"), exist_ok=True)
     Image.fromarray(scene.astype(np.uint8)).resize((1500, 750)).save(os.path.join(out, "scene_preview.jpg"), quality=85)
     hfov, w, h = 60.0, 1600, 1200
@@ -199,4 +260,5 @@ def main(out):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "testdata")
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    main(args[0] if args else "testdata", hard="--hard" in sys.argv)

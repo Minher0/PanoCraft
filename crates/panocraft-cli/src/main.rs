@@ -47,6 +47,21 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("stitch") => stitch(&engine, &args[1..]),
+        Some("analyze") => {
+            // camera motion and frame selection of a video (debugging aid)
+            let path = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("analyze <vidéo>"))?);
+            let info = panocore::video::probe(&engine, &path)?;
+            let stats = panocore::video::analyze(&engine, &path, &info, Default::default(), &JobCtx::silent())?;
+            let geom = panocore::video::FrameGeom::new(&info, panocore::video::hfov_for(&info, panocore::video::PHONE_VIDEO_HFOV), false);
+            let sel = panocore::video::select(&stats, Default::default(), geom)?;
+            let ori = panocore::video::orientations(&stats, geom);
+            let blur = panocore::video::motion_blurred(&stats);
+            println!("{} images analysées, {} retenues, déplacement total {:.2} largeurs", stats.len(), sel.len(), panocore::video::travel(&stats));
+            for &i in &sel {
+                println!("image {i:5}  lacet {:7.1}°  tangage {:6.1}°  netteté {:8.1}{}", ori[i].0, ori[i].1, stats[i].sharpness, if blur[i] { "  (bougé)" } else { "" });
+            }
+            Ok(())
+        }
         _ => {
             println!("{USAGE}");
             Ok(())
@@ -139,8 +154,8 @@ fn stitch(engine: &Engine, args: &[String]) -> Result<()> {
     eprintln!("{} images", project.images.len());
     let info = project.align(engine, &settings, &ctx.sub(0.15, 0.6))?;
     eprintln!(
-        "aligné : projection {} · {:.0}°×{:.0}° · {}×{} · 360°={} sphère={} · {} points · non reliées : {:?}",
-        info.projection, info.hfov, info.vfov, info.width, info.height, info.is360, info.full_sphere, info.control_points, info.unconnected_images
+        "aligné : projection {} · {:.0}°×{:.0}° · {}×{} · 360°={} sphère={} · {} points · non reliées : {:?} · placées d'après le mouvement : {:?} · rendues : {}",
+        info.projection, info.hfov, info.vfov, info.width, info.height, info.is360, info.full_sphere, info.control_points, info.unconnected_images, info.approx_images, info.used_images.len()
     );
     if view != View::default() {
         let i = project.set_view(engine, view, &ctx.sub(0.6, 0.62))?;

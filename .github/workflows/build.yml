@@ -37,6 +37,10 @@ jobs:
         run: target/release/panocraft-cli stitch testdata/video/pan.mp4 -o out/pan.jpg
       - name: Stitch 360° video loop
         run: target/release/panocraft-cli stitch testdata/video/loop360.mp4 -o out/loop360.jpg --fill fast --scale 0.5
+      - name: Irregular videos (back and forth, rows, quick swing) cover everything seen
+        run: |
+          python3 scripts/make_test_data.py testdata --hard
+          python3 scripts/check_video_coverage.py testdata out/hard
       - uses: actions/upload-artifact@v4
         with:
           name: test-panoramas

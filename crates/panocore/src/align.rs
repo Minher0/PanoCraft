@@ -38,11 +38,20 @@ pub struct AlignOptions {
     pub hfov: Option<f64>,
     /// Remove control points on clouds/sky (Celeste).
     pub celeste: bool,
+    /// Estimated camera orientation (yaw, pitch in degrees) of each image, from
+    /// the video's motion analysis: used to find overlapping frames whatever the
+    /// order they were filmed in, and to place frames no feature could link.
+    #[serde(default)]
+    pub initial: Option<Vec<(f64, f64)>>,
+    /// Images whose matches are not trusted (motion blur): with `initial`, their
+    /// control points are dropped and they are placed from the motion estimate.
+    #[serde(default)]
+    pub unreliable: Vec<usize>,
 }
 
 impl Default for AlignOptions {
     fn default() -> Self {
-        AlignOptions { sequential: false, lens: LensType::Rectilinear, hfov: None, celeste: true }
+        AlignOptions { sequential: false, lens: LensType::Rectilinear, hfov: None, celeste: true, initial: None, unreliable: vec![] }
     }
 }
 
@@ -61,8 +70,12 @@ pub struct PanoInfo {
     pub image_count: usize,
     /// Images of the main connected group: the only ones rendered.
     pub used_images: Vec<usize>,
-    /// Images that could not be linked to the main group.
+    /// Images that could not be linked to the main group (not rendered).
     pub unconnected_images: Vec<usize>,
+    /// Images rendered at the position estimated from the video motion because
+    /// no control point links them to the rest (seams may be visible there).
+    #[serde(default)]
+    pub approx_images: Vec<usize>,
     pub control_points: usize,
 }
 
@@ -124,6 +137,7 @@ pub fn align(engine: &Engine, dir: &Path, images: &[PathBuf], opts: &AlignOption
     }
     std::fs::create_dir_all(dir)?;
     let n = images.len();
+    let initial = opts.initial.as_ref().filter(|v| v.len() == n);
 
     // 1. project
     ctx.report("match", "Lecture des images…", 0.0);
@@ -135,32 +149,55 @@ pub fn align(engine: &Engine, dir: &Path, images: &[PathBuf], opts: &AlignOption
     a.extend(images.iter().map(|p| p.to_string_lossy().into_owned()));
     engine.run("pto_gen", &a, dir, ctx, &mut |_| {})?;
     ensure_fov(&dir.join("p0.pto"), opts)?;
-
-    // 2. control points, with a more thorough retry when images stay unconnected
-    let base = if opts.sequential {
-        args(&["--linearmatch", "--linearmatchlen=3"])
-    } else {
-        args(&["--multirow"])
-    };
-    let mut cp = base.clone();
-    if opts.celeste {
-        cp.push("--celeste".into());
+    if let Some(init) = initial {
+        let mut pto = Pto::load(&dir.join("p0.pto"))?;
+        for (img, &(y, p)) in pto.images_mut().into_iter().zip(init) {
+            img.set_f64("y", wrap180(y));
+            img.set_f64("p", p.clamp(-90.0, 90.0));
+        }
+        pto.save(&dir.join("p0.pto"))?;
     }
+
+    // 2. control points
+    let celeste = |mut v: Vec<String>| {
+        if opts.celeste {
+            v.push("--celeste".into());
+        }
+        v
+    };
     let (w_cp, w_opt) = if opts.sequential { (0.35, 0.5) } else { (0.6, 0.85) };
-    run_cpfind(engine, dir, &cp, "p0.pto", "p1.pto", n, &ctx.sub(0.02, w_cp))?;
-    let mut groups = Pto::load(&dir.join("p1.pto"))?.connected_groups();
-    if groups.len() > 1 {
-        let mut retry = base;
-        retry.extend(args(&["--fullscale", "--sieve1size=200", "--ransaciter=2000"]));
-        if opts.sequential {
-            retry = args(&["--linearmatch", "--linearmatchlen=5", "--fullscale", "--sieve1size=200"]);
+    let mut groups;
+    if opts.sequential {
+        // neighbours in time, plus (with the motion estimate) neighbours in space:
+        // rows, going back, coming full circle…
+        run_cpfind(engine, dir, &celeste(args(&["--linearmatch", "--linearmatchlen=3"])), "p0.pto", "p1.pto", n, &ctx.sub(0.02, w_cp * 0.5))?;
+        if initial.is_some() {
+            run_cpfind(engine, dir, &celeste(args(&["--prealigned"])), "p0.pto", "p1s.pto", n, &ctx.sub(w_cp * 0.5, w_cp))?;
+            merge_control_points(&dir.join("p1.pto"), &dir.join("p1s.pto"))?;
         }
-        run_cpfind(engine, dir, &retry, "p0.pto", "p1b.pto", n, &ctx.sub(w_cp, w_cp + 0.05))?;
-        let g2 = Pto::load(&dir.join("p1b.pto"))?.connected_groups();
-        if g2[0].len() > groups[0].len() || (g2[0].len() == groups[0].len() && g2.len() < groups.len()) {
-            std::fs::rename(dir.join("p1b.pto"), dir.join("p1.pto"))?;
-            groups = g2;
+        groups = Pto::load(&dir.join("p1.pto"))?.connected_groups();
+        if groups.len() > 1 {
+            // links missing (blur, fast move): look harder at close neighbours
+            run_cpfind(engine, dir, &args(&["--linearmatch", "--linearmatchlen=6", "--fullscale", "--sieve1size=200"]), "p0.pto", "p1b.pto", n, &ctx.sub(w_cp, w_cp + 0.05))?;
+            merge_control_points(&dir.join("p1.pto"), &dir.join("p1b.pto"))?;
+            groups = Pto::load(&dir.join("p1.pto"))?.connected_groups();
         }
+    } else {
+        run_cpfind(engine, dir, &celeste(args(&["--multirow"])), "p0.pto", "p1.pto", n, &ctx.sub(0.02, w_cp))?;
+        groups = Pto::load(&dir.join("p1.pto"))?.connected_groups();
+        if groups.len() > 1 {
+            run_cpfind(engine, dir, &args(&["--multirow", "--fullscale", "--sieve1size=200", "--ransaciter=2000"]), "p0.pto", "p1b.pto", n, &ctx.sub(w_cp, w_cp + 0.05))?;
+            let g2 = Pto::load(&dir.join("p1b.pto"))?.connected_groups();
+            if g2[0].len() > groups[0].len() || (g2[0].len() == groups[0].len() && g2.len() < groups.len()) {
+                std::fs::rename(dir.join("p1b.pto"), dir.join("p1.pto"))?;
+                groups = g2;
+            }
+        }
+    }
+    if initial.is_some() && !opts.unreliable.is_empty() {
+        // smeared frames give imprecise matches that bend the panorama: the
+        // motion estimate places them better
+        groups = drop_control_points(&dir.join("p1.pto"), &opts.unreliable)?;
     }
     if groups[0].len() < 2 {
         bail!("Aucune correspondance trouvée entre les images : vérifiez qu'elles se chevauchent (30 % minimum).");
@@ -175,26 +212,140 @@ pub fn align(engine: &Engine, dir: &Path, images: &[PathBuf], opts: &AlignOption
     }
     optimise(engine, dir, "p3.pto", "p4.pto", &ctx.sub(w_cp + 0.05, w_opt))?;
 
-    // 4. sequences: now that frames are roughly placed, match every overlapping
-    //    pair (closes 360° loops and links rows), then optimise again.
-    let mut last = "p4.pto";
-    if opts.sequential {
-        let ok = run_cpfind(engine, dir, &args(&["--prealigned"]), "p4.pto", "p5.pto", n, &ctx.sub(w_opt, 0.75)).is_ok()
+    // 4. sequences: with frames now placed, match every overlapping pair
+    //    (closes 360° loops, links rows), then optimise again
+    let mut last = "p4.pto".to_string();
+    // With the motion estimate, the first pass already matched every overlapping
+    // pair: a second pass is only worth it when some frames are still unlinked.
+    let unlinked = Pto::load(&dir.join("p4.pto"))?.connected_groups().len() > 1;
+    if opts.sequential && (initial.is_none() || unlinked) {
+        if let Some(init) = initial {
+            // frames nothing linked yet: put them where the camera motion says
+            let mut pto = Pto::load(&dir.join("p4.pto"))?;
+            if !place_groups(&mut pto, init).is_empty() {
+                pto.save(&dir.join("p4.pto"))?;
+            }
+        }
+        let ok = run_cpfind(engine, dir, &celeste(args(&["--prealigned"])), "p4.pto", "p5.pto", n, &ctx.sub(w_opt, 0.75)).is_ok()
+            && merge_control_points(&dir.join("p5.pto"), &dir.join("p4.pto")).is_ok()
+            && (initial.is_none() || opts.unreliable.is_empty() || drop_control_points(&dir.join("p5.pto"), &opts.unreliable).is_ok())
             && engine.run("cpclean", &args(&["-o", "p6.pto", "p5.pto"]), dir, ctx, &mut |_| {}).is_ok()
             && optimise(engine, dir, "p6.pto", "p7.pto", &ctx.sub(0.75, 0.92)).is_ok();
-        if ok {
-            last = "p7.pto";
+        // keep it only if it did not wreck the alignment (hand-held video: little roll)
+        if ok && plausible(&Pto::load(&dir.join("p4.pto"))?, &Pto::load(&dir.join("p7.pto"))?) {
+            last = "p7.pto".into();
         }
         ctx.check()?;
+    }
+    let mut placed = Vec::new();
+    if let Some(init) = initial {
+        let mut pto = Pto::load(&dir.join(&last))?;
+        placed = place_groups(&mut pto, init);
+        if !placed.is_empty() {
+            pto.save(&dir.join("placed.pto"))?;
+            last = "placed.pto".into();
+        }
     }
 
     // 5. output parameters
     ctx.report("optimize", "Redressement…", 0.95);
-    engine.run("pano_modify", &args(&["--straighten", "--center", "--fov=AUTO", "--canvas=AUTO", "-o", "p8.pto", last]), dir, ctx, &mut |_| {})?;
+    engine.run("pano_modify", &args(&["--straighten", "--center", "--fov=AUTO", "--canvas=AUTO", "-o", "p8.pto", &last]), dir, ctx, &mut |_| {})?;
     let out = dir.join("aligned.pto");
-    let info = finalize(engine, dir, "p8.pto", &out, ctx)?;
+    let info = finalize(engine, dir, "p8.pto", &out, &placed, ctx)?;
     ctx.report("optimize", "Alignement terminé", 1.0);
     Ok((out, info))
+}
+
+/// Removes the control points touching `images`; returns the new connected groups.
+fn drop_control_points(path: &Path, images: &[usize]) -> Result<Vec<Vec<usize>>> {
+    let mut pto = Pto::load(path)?;
+    pto.lines.retain(|l| match l {
+        crate::pto::Line::C(c) => {
+            let a = c.get_f64("n").map(|v| v as usize);
+            let b = c.get_f64("N").map(|v| v as usize);
+            !(a.is_some_and(|a| images.contains(&a)) || b.is_some_and(|b| images.contains(&b)))
+        }
+        _ => true,
+    });
+    pto.save(path)?;
+    Ok(pto.connected_groups())
+}
+
+/// Mean absolute roll of the images, degrees.
+fn mean_roll(pto: &Pto) -> f64 {
+    let r: Vec<f64> = (0..pto.image_count()).filter_map(|i| pto.image_f64(i, "r")).map(|r| wrap180(r).abs()).collect();
+    if r.is_empty() {
+        0.0
+    } else {
+        r.iter().sum::<f64>() / r.len() as f64
+    }
+}
+
+/// The second pass is kept only if it linked more frames without making the
+/// frames of the sweep roll a lot more (a sign of false matches).
+fn plausible(before: &Pto, after: &Pto) -> bool {
+    let (gb, ga) = (before.connected_groups(), after.connected_groups());
+    let linked_more = ga.len() < gb.len() || ga[0].len() > gb[0].len();
+    linked_more && mean_roll(after) <= mean_roll(before) + 5.0
+}
+
+fn wrap180(a: f64) -> f64 {
+    (a + 180.0).rem_euclid(360.0) - 180.0
+}
+
+/// Adds the control points of `extra` to the project `base` (same images).
+fn merge_control_points(base: &Path, extra: &Path) -> Result<()> {
+    let mut b = Pto::load(base)?;
+    let e = Pto::load(extra)?;
+    let known: std::collections::HashSet<String> = b.lines.iter().filter_map(|l| if let crate::pto::Line::C(c) = l { Some(format!("{c:?}")) } else { None }).collect();
+    let add: Vec<crate::pto::Line> = e.lines.into_iter().filter(|l| matches!(l, crate::pto::Line::C(c) if !known.contains(&format!("{c:?}")))).collect();
+    if !add.is_empty() {
+        b.lines.extend(add);
+        b.save(base)?;
+    }
+    Ok(())
+}
+
+/// Moves every group of images not linked to the main one so that it sits,
+/// relative to the main group, where the motion estimate put it. Returns the
+/// moved images.
+pub fn place_groups(pto: &mut Pto, initial: &[(f64, f64)]) -> Vec<usize> {
+    let groups = pto.connected_groups();
+    if groups.len() < 2 {
+        return vec![];
+    }
+    // mean (optimised − estimated) orientation of a group
+    let offset = |pto: &Pto, g: &[usize]| -> (f64, f64) {
+        let d: Vec<(f64, f64)> = g
+            .iter()
+            .filter_map(|&i| Some((wrap180(pto.image_f64(i, "y")? - initial.get(i)?.0), pto.image_f64(i, "p")? - initial[i].1)))
+            .collect();
+        if d.is_empty() {
+            return (0.0, 0.0);
+        }
+        let r = d[0].0;
+        let yaw = d.iter().map(|x| r + wrap180(x.0 - r)).sum::<f64>() / d.len() as f64;
+        let pitch = d.iter().map(|x| x.1).sum::<f64>() / d.len() as f64;
+        (yaw, pitch)
+    };
+    let main = offset(pto, &groups[0]);
+    let mut moved = Vec::new();
+    for g in &groups[1..] {
+        let o = offset(pto, g);
+        let (dy, dp) = (wrap180(main.0 - o.0), main.1 - o.1);
+        let mut imgs = pto.images_mut();
+        for &i in g {
+            if let Some(img) = imgs.get_mut(i) {
+                if let (Some(y), Some(p)) = (img.get_f64("y"), img.get_f64("p")) {
+                    img.set_f64("y", wrap180(y + dy));
+                    img.set_f64("p", (p + dp).clamp(-90.0, 90.0));
+                    moved.push(i);
+                }
+            }
+        }
+    }
+    moved.sort_unstable();
+    moved
 }
 
 /// pto_gen falls back to 50° (or refuses) without EXIF data: force the requested/default FOV.
@@ -219,7 +370,7 @@ fn ensure_fov(path: &Path, opts: &AlignOptions) -> Result<()> {
 }
 
 /// Normalises the output (crop removed, 360° snapped) and returns its summary.
-fn finalize(engine: &Engine, dir: &Path, input: &str, out: &Path, ctx: &JobCtx) -> Result<PanoInfo> {
+fn finalize(engine: &Engine, dir: &Path, input: &str, out: &Path, placed: &[usize], ctx: &JobCtx) -> Result<PanoInfo> {
     // Hugin's own projection choice (autooptimiser -s) is not stable from one run
     // to the next: measure the real angular extent in equirectangular, then decide.
     let measured = dir.join("measure.pto");
@@ -251,7 +402,15 @@ fn finalize(engine: &Engine, dir: &Path, input: &str, out: &Path, ctx: &JobCtx) 
     let mut pto = Pto::load(&snapped)?;
     cap_canvas(&mut pto, MAX_CANVAS_PIXELS);
     pto.save(out).with_context(|| "copie du projet aligné")?;
-    info_of(&pto)
+    let mut info = info_of(&pto)?;
+    if !placed.is_empty() {
+        let extra: Vec<usize> = placed.iter().copied().filter(|i| !info.used_images.contains(i)).collect();
+        info.used_images.extend(extra);
+        info.used_images.sort_unstable();
+        info.unconnected_images.retain(|i| !placed.contains(i));
+        info.approx_images = placed.to_vec();
+    }
+    Ok(info)
 }
 
 /// Largest canvas PanoCraft will render (pixels): beyond that the tools run out of memory.
@@ -344,6 +503,7 @@ pub fn info_of(pto: &Pto) -> Result<PanoInfo> {
         image_count: pto.image_count(),
         used_images: used,
         unconnected_images: unconnected,
+        approx_images: vec![],
         control_points: pto.control_point_count(),
     })
 }
@@ -360,6 +520,16 @@ mod tests {
         assert_eq!(auto_projection(360.0, 180.0), proj::EQUIRECTANGULAR);
         assert_eq!(auto_projection(150.0, 130.0), proj::EQUIRECTANGULAR);
         assert_eq!(vfov_of(proj::EQUIRECTANGULAR, 360.0, 2000, 1000), 180.0);
+    }
+
+    #[test]
+    fn groups_placed_from_motion() {
+        // images 0-1 linked (optimised 10° off their estimate), image 2 alone
+        let mut pto = Pto::parse("p f1 w100 h50 v90\ni w10 h10 y10 p0 r0 n\"a\"\ni w10 h10 y40 p0 r0 n\"b\"\ni w10 h10 y0 p0 r0 n\"c\"\nc n0 N1 x1 y1 X1 Y1 t0\n");
+        let moved = place_groups(&mut pto, &[(0.0, 0.0), (30.0, 0.0), (60.0, 5.0)]);
+        assert_eq!(moved, vec![2]);
+        assert!((pto.image_f64(2, "y").unwrap() - 70.0).abs() < 1e-9);
+        assert!((pto.image_f64(2, "p").unwrap() - 5.0).abs() < 1e-9);
     }
 
     #[test]

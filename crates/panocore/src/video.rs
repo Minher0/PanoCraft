@@ -197,8 +197,8 @@ pub fn analyze(engine: &Engine, path: &Path, info: &VideoInfo, range: TimeRange,
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct SelectOptions {
-    /// Camera travel between kept frames, as a fraction of the frame size.
-    /// 0.4 → consecutive frames overlap by ~60 %.
+    /// Share of each kept frame that must be new (not seen in the frames kept
+    /// so far). 0.4 → each frame overlaps what is already covered by ~60 %.
     pub step: f32,
     pub max_frames: usize,
 }
@@ -207,6 +207,49 @@ impl Default for SelectOptions {
     fn default() -> Self {
         SelectOptions { step: 0.4, max_frames: 80 }
     }
+}
+
+/// Angular geometry of a video frame.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct FrameGeom {
+    /// Field of view of the frame, degrees.
+    pub hfov: f64,
+    pub vfov: f64,
+    /// Rotation that moves the image content by one frame width / height
+    /// (measured at the centre of the frame), degrees.
+    pub deg_per_width: f64,
+    pub deg_per_height: f64,
+}
+
+impl FrameGeom {
+    pub fn new(info: &VideoInfo, hfov: f64, fisheye: bool) -> FrameGeom {
+        let aspect = info.height as f64 / info.width.max(1) as f64;
+        let h = hfov.to_radians();
+        let (vfov, dpw) = if fisheye {
+            (hfov * aspect, hfov)
+        } else {
+            ((2.0 * ((h / 2.0).tan() * aspect).atan()).to_degrees(), (2.0 * (h / 2.0).tan()).to_degrees())
+        };
+        FrameGeom { hfov, vfov, deg_per_width: dpw, deg_per_height: dpw * aspect }
+    }
+}
+
+/// Camera orientation (yaw, pitch in degrees, Hugin's convention: yaw to the
+/// right and pitch up are positive) of every frame, from the image motion: a
+/// yaw step moves the image less when the camera looks up or down.
+pub fn orientations(stats: &[FrameStat], g: FrameGeom) -> Vec<(f64, f64)> {
+    let mut out = Vec::with_capacity(stats.len());
+    let mut yaw = 0.0;
+    for (i, s) in stats.iter().enumerate() {
+        // the measured shift is positive when the camera tilts down
+        let pitch = (-s.y as f64 * g.deg_per_height).clamp(-90.0, 90.0);
+        if i > 0 {
+            let c = pitch.to_radians().cos().max(0.15);
+            yaw += (s.x - stats[i - 1].x) as f64 * g.deg_per_width / c;
+        }
+        out.push((yaw, pitch));
+    }
+    out
 }
 
 fn dist(a: &FrameStat, b: &FrameStat) -> f32 {
@@ -218,57 +261,196 @@ pub fn travel(stats: &[FrameStat]) -> f32 {
     stats.windows(2).map(|w| dist(&w[0], &w[1])).sum()
 }
 
-/// Chooses the frames to stitch (indices into `stats`).
-pub fn select(stats: &[FrameStat], opts: SelectOptions) -> Result<Vec<usize>> {
+/// What the kept frames already show, on a yaw/pitch grid.
+struct Coverage {
+    cell: f64,
+    yaw0: f64,
+    w: usize,
+    h: usize,
+    wrap: bool,
+    grid: Vec<bool>,
+    g: FrameGeom,
+}
+
+impl Coverage {
+    fn new(ori: &[(f64, f64)], g: FrameGeom) -> Coverage {
+        let cell = 1.5;
+        let (lo, hi) = ori.iter().fold((f64::MAX, f64::MIN), |(lo, hi), o| (lo.min(o.0), hi.max(o.0)));
+        // a full turn: yaw wraps around
+        let wrap = hi - lo + g.hfov >= 360.0;
+        let (yaw0, span) = if wrap { (0.0, 360.0) } else { (lo - g.hfov * 2.0, hi - lo + g.hfov * 4.0) };
+        let w = (span / cell).ceil() as usize;
+        let h = (180.0 / cell).ceil() as usize;
+        Coverage { cell, yaw0, w, h, wrap, grid: vec![false; w * h], g }
+    }
+
+    /// Cells seen by a frame looking at (yaw, pitch).
+    fn cells(&self, yaw: f64, pitch: f64, mut f: impl FnMut(usize)) {
+        let (top, bottom) = ((pitch + self.g.vfov / 2.0).min(90.0), (pitch - self.g.vfov / 2.0).max(-90.0));
+        let r0 = ((90.0 - top) / self.cell) as usize;
+        let r1 = (((90.0 - bottom) / self.cell) as usize).min(self.h - 1);
+        // the frame spans more yaw away from the horizon
+        let half = (self.g.hfov / 2.0 / pitch.to_radians().cos().max(0.05)).min(180.0);
+        let c0 = ((yaw - half - self.yaw0) / self.cell).floor() as i64;
+        let c1 = ((yaw + half - self.yaw0) / self.cell).floor() as i64;
+        for r in r0..=r1 {
+            for c in c0..=c1 {
+                let c = if self.wrap { c.rem_euclid(self.w as i64) } else { c.clamp(0, self.w as i64 - 1) };
+                f(r * self.w + c as usize);
+            }
+        }
+    }
+
+    fn new_fraction(&self, o: (f64, f64)) -> f64 {
+        let (mut n, mut new) = (0usize, 0usize);
+        self.cells(o.0, o.1, |i| {
+            n += 1;
+            if !self.grid[i] {
+                new += 1;
+            }
+        });
+        if n == 0 {
+            0.0
+        } else {
+            new as f64 / n as f64
+        }
+    }
+
+    fn mark(&mut self, o: (f64, f64)) {
+        let mut cells = Vec::new();
+        self.cells(o.0, o.1, |i| cells.push(i));
+        for i in cells {
+            self.grid[i] = true;
+        }
+    }
+}
+
+/// Frames taken while the camera moved much faster than the rest of the sweep
+/// (a quick swing): they are smeared by motion blur, their features unreliable.
+pub fn motion_blurred(stats: &[FrameStat]) -> Vec<bool> {
+    let n = stats.len();
+    if n < 3 {
+        return vec![false; n];
+    }
+    let step: Vec<f32> = (0..n).map(|i| if i == 0 { dist(&stats[0], &stats[1]) } else { dist(&stats[i - 1], &stats[i]) }).collect();
+    let speed: Vec<f32> = (0..n).map(|i| step[i].max(step[(i + 1).min(n - 1)])).collect();
+    let mut moving: Vec<f32> = speed.iter().copied().filter(|&v| v > 0.002).collect();
+    if moving.is_empty() {
+        return vec![false; n];
+    }
+    moving.sort_by(|a, b| a.total_cmp(b));
+    let median = moving[moving.len() / 2];
+    let limit = (3.0 * median).max(0.05);
+    speed.iter().map(|&v| v > limit).collect()
+}
+
+/// Blurry frames (e.g. during a quick swing) whose view is already shown by
+/// sharp frames: useful to link the sweep, but better left out of the render.
+/// `ori`: final orientation of each frame, `blurred`: from [`motion_blurred`].
+pub fn redundant_blurry(ori: &[(f64, f64)], blurred: &[bool], geom: FrameGeom) -> Vec<usize> {
+    if ori.len() != blurred.len() || ori.len() < 3 {
+        return vec![];
+    }
+    let sharp = |i: usize| !blurred[i];
+    let mut cov = Coverage::new(ori, geom);
+    for i in (0..ori.len()).filter(|&i| sharp(i)) {
+        cov.mark(ori[i]);
+    }
+    (0..ori.len()).filter(|&i| !sharp(i) && cov.new_fraction(ori[i]) < 0.2).collect()
+}
+
+/// Chooses the frames to stitch (sorted indices into `stats`).
+///
+/// Works on what the camera *saw*, not on the path it took: a frame is kept
+/// when ~`step` of it is new while still overlapping what is covered, so going
+/// back and forth, pausing, changing speed or sweeping several rows neither
+/// leaves gaps nor piles up duplicates. Quick swings are sampled more densely.
+pub fn select(stats: &[FrameStat], opts: SelectOptions, geom: FrameGeom) -> Result<Vec<usize>> {
     let n = stats.len();
     if n < 2 || travel(stats) < 0.3 {
         bail!("La vidéo ne contient pas assez de mouvement : balayez la scène lentement en tournant sur vous-même.");
     }
-    let mut step = opts.step.max(0.05);
+    let ori = orientations(stats, geom);
+    let mut step = opts.step.clamp(0.05, 0.9) as f64;
     loop {
-        let sel = select_with_step(stats, step);
-        if sel.len() <= opts.max_frames.max(2) {
+        let sel = select_coverage(stats, &ori, geom, step);
+        if sel.len() <= opts.max_frames.max(2) || step >= 0.85 {
             return Ok(sel);
         }
-        step *= sel.len() as f32 / opts.max_frames as f32 * 1.02;
+        step = (step * (sel.len() as f64 / opts.max_frames as f64).sqrt() * 1.05).min(0.85);
     }
 }
 
-fn sharpest(stats: &[FrameStat], cands: impl Iterator<Item = usize>) -> Option<usize> {
-    cands.max_by(|&a, &b| stats[a].sharpness.total_cmp(&stats[b].sharpness))
-}
-
-fn select_with_step(stats: &[FrameStat], step: f32) -> Vec<usize> {
+fn select_coverage(stats: &[FrameStat], ori: &[(f64, f64)], geom: FrameGeom, step: f64) -> Vec<usize> {
     let n = stats.len();
-    let first = sharpest(stats, (0..n).take_while(|&i| dist(&stats[0], &stats[i]) < 0.15 * step)).unwrap_or(0);
+    let blurred = motion_blurred(stats);
+    let mut cov = Coverage::new(ori, geom);
+    let sharper = |a: usize, b: usize| stats[a].sharpness > stats[b].sharpness;
+    // start: sharpest frame while the camera has barely moved
+    let first = (0..n)
+        .take_while(|&i| (ori[i].0 - ori[0].0).abs() < geom.hfov * 0.1 && (ori[i].1 - ori[0].1).abs() < geom.vfov * 0.1)
+        .fold(0, |b, i| if sharper(i, b) { i } else { b });
     let mut sel = vec![first];
-    let mut last = first;
-    loop {
-        let mut cands = Vec::new();
-        let mut k = last + 1;
-        let mut exceeded = None;
-        while k < n {
-            let d = dist(&stats[last], &stats[k]);
-            if d > step {
-                exceeded = Some(k);
-                break;
-            }
-            if d >= 0.7 * step {
-                cands.push(k);
-            }
-            k += 1;
+    cov.mark(ori[first]);
+    // best candidate since the last kept frame (enough new content, sharpest),
+    // and the latest frame adding a little (fallback when the camera jumps);
+    // each with the share of new content it had
+    let mut best: Option<(usize, f64)> = None;
+    let mut last_small: Option<(usize, f64)> = None;
+    for i in 0..n {
+        if i == first {
+            continue;
         }
-        let Some(ex) = exceeded else { break };
-        let next = sharpest(stats, cands.into_iter()).unwrap_or(if ex > last + 1 { ex - 1 } else { ex });
-        sel.push(next);
-        last = next;
+        // motion-blurred frames match poorly: keep them closer together
+        let t = if blurred[i] { step * 0.5 } else { step };
+        let nf = cov.new_fraction(ori[i]);
+        // the camera turns back towards what is covered: keep the frame that
+        // reached furthest, or that end of the scene would be lost
+        let pending = best.or(last_small);
+        if let Some((p, pnf)) = pending {
+            if pnf > 0.08 && nf < 0.5 * pnf {
+                sel.push(p);
+                cov.mark(ori[p]);
+                best = None;
+                last_small = None;
+                continue;
+            }
+        }
+        if nf > t {
+            let pick = best.or(last_small).map(|c| c.0).unwrap_or(i);
+            sel.push(pick);
+            cov.mark(ori[pick]);
+            best = None;
+            last_small = None;
+            if pick != i {
+                let nf2 = cov.new_fraction(ori[i]);
+                if nf2 > t {
+                    // still too far (fast move): keep this one as well
+                    sel.push(i);
+                    cov.mark(ori[i]);
+                } else if nf2 >= 0.75 * t {
+                    best = Some((i, nf2));
+                } else if nf2 > 0.02 {
+                    last_small = Some((i, nf2));
+                }
+            }
+        } else if nf >= 0.75 * t {
+            if best.map_or(true, |(b, _)| sharper(i, b)) {
+                best = Some((i, nf));
+            }
+        } else if nf > 0.02 && last_small.map_or(true, |(_, lnf)| nf >= lnf * 0.9) {
+            last_small = Some((i, nf));
+        }
     }
-    // cover the end of the sweep
-    let end = &stats[n - 1];
-    if dist(&stats[last], end) > 0.35 * step {
-        let tail = sharpest(stats, (last + 1..n).filter(|&k| dist(&stats[k], end) < 0.15 * step)).unwrap_or(n - 1);
-        sel.push(tail);
+    // whatever is left at the end of the video
+    for c in [best, last_small].into_iter().flatten() {
+        if cov.new_fraction(ori[c.0]) > 0.05 {
+            sel.push(c.0);
+            cov.mark(ori[c.0]);
+        }
     }
+    sel.sort_unstable();
+    sel.dedup();
     sel
 }
 
@@ -486,18 +668,57 @@ mod tests {
         assert!(c > 0.1);
     }
 
+    fn geom() -> FrameGeom {
+        FrameGeom::new(&VideoInfo { duration: 0.0, width: 1280, height: 720, fps: 30.0, rotation: 0, codec: String::new() }, 65.0, false)
+    }
+
+    fn sweep(path: &[(f32, f32)]) -> Vec<FrameStat> {
+        path.iter().enumerate().map(|(i, &(x, y))| FrameStat { x, y, sharpness: 100.0 + (i % 7) as f32, confidence: 1.0 }).collect()
+    }
+
     #[test]
-    fn selection_spacing() {
-        // constant pan of 0.02 frame/frame over 200 frames → 4 frame widths
-        let stats: Vec<FrameStat> = (0..200).map(|i| FrameStat { x: i as f32 * 0.02, y: 0.0, sharpness: (i % 7) as f32, confidence: 1.0 }).collect();
-        let sel = select(&stats, SelectOptions { step: 0.4, max_frames: 80 }).unwrap();
-        assert!(sel.len() >= 10 && sel.len() <= 13, "{sel:?}");
-        for w in sel.windows(2) {
-            let d = stats[w[1]].x - stats[w[0]].x;
-            assert!(d > 0.2 && d <= 0.41, "{d}");
-        }
-        assert!(*sel.last().unwrap() >= 190);
-        let few = select(&stats, SelectOptions { step: 0.4, max_frames: 5 }).unwrap();
-        assert!(few.len() <= 5);
+    fn steady_pan_keeps_regular_frames() {
+        let path: Vec<(f32, f32)> = (0..200).map(|i| (i as f32 * 0.02, 0.0)).collect();
+        let stats = sweep(&path);
+        let sel = select(&stats, SelectOptions::default(), geom()).unwrap();
+        assert!(sel.len() >= 9 && sel.len() <= 14, "{sel:?}");
+        assert!(*sel.last().unwrap() >= 185, "end not covered: {sel:?}");
+        let few = select(&stats, SelectOptions { step: 0.4, max_frames: 5 }, geom()).unwrap();
+        // fewer frames, but never so few that neighbours stop overlapping
+        assert!(few.len() < sel.len() && few.len() <= 8, "{few:?}");
+    }
+
+    #[test]
+    fn going_back_adds_no_duplicates() {
+        // right 2 widths, back to the start, then 1 width further left
+        let mut path: Vec<(f32, f32)> = (0..100).map(|i| (i as f32 * 0.02, 0.0)).collect();
+        path.extend((0..150).map(|i| (2.0 - i as f32 * 0.02, 0.0)));
+        let stats = sweep(&path);
+        let sel = select(&stats, SelectOptions::default(), geom()).unwrap();
+        let back: Vec<usize> = sel.iter().copied().filter(|&i| i >= 100 && stats[i].x > 0.0).collect();
+        assert!(back.len() <= 1, "duplicates on the way back: {back:?}");
+        assert!(sel.iter().any(|&i| stats[i].x < -0.8), "left end missing: {sel:?}");
+        assert!(sel.iter().any(|&i| stats[i].x > 1.85), "right end (where the camera turned back) missing: {sel:?}");
+    }
+
+    #[test]
+    fn quick_swing_is_flagged() {
+        let mut path: Vec<(f32, f32)> = (0..60).map(|i| (i as f32 * 0.02, 0.0)).collect();
+        path.extend((1..10).map(|i| (1.2 + i as f32 * 0.12, 0.0)));
+        path.extend((1..60).map(|i| (2.28 + i as f32 * 0.02, 0.0)));
+        let b = motion_blurred(&sweep(&path));
+        assert!(b[60..68].iter().all(|&x| x) && !b[10] && !b[100], "{b:?}");
+    }
+
+    #[test]
+    fn rows_are_both_covered() {
+        // horizon row to the right, tilt up one height, row back to the left
+        let mut path: Vec<(f32, f32)> = (0..100).map(|i| (i as f32 * 0.025, 0.0)).collect();
+        path.extend((0..30).map(|i| (2.5, i as f32 * 0.03)));
+        path.extend((0..100).map(|i| (2.5 - i as f32 * 0.025 * 0.8, 0.9)));
+        let stats = sweep(&path);
+        let sel = select(&stats, SelectOptions::default(), geom()).unwrap();
+        let upper = sel.iter().filter(|&&i| stats[i].y > 0.5).count();
+        assert!(upper >= 5, "upper row under-sampled: {sel:?}");
     }
 }

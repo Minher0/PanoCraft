@@ -18,7 +18,7 @@ use crate::imageops;
 use crate::job::JobCtx;
 use crate::pto::{CropLrtb, Pto};
 use crate::render::{self, Blender, RenderJob};
-use crate::video::{self, SelectOptions, TimeRange, VideoInfo};
+use crate::video::{self, FrameGeom, SelectOptions, TimeRange, VideoInfo};
 use anyhow::{anyhow, bail, Context, Result};
 use image::{DynamicImage, RgbaImage};
 use rayon::prelude::*;
@@ -238,7 +238,22 @@ pub struct Project {
     pub view: View,
     current: Option<PathBuf>,
     pub info: Option<PanoInfo>,
+    /// Connectivity found by the alignment (kept across view changes).
+    align_info: Option<PanoInfo>,
+    /// Video: camera orientation (yaw, pitch) estimated for each extracted frame.
+    initial: Option<Vec<(f64, f64)>>,
+    /// Video: extracted frames taken during a quick swing (motion blur).
+    blurred: Option<Vec<bool>>,
     revision: AtomicUsize,
+}
+
+/// Horizontal field of view assumed for a video (no EXIF in videos).
+fn video_hfov(settings: &StitchSettings, info: &VideoInfo) -> f64 {
+    let long_side = settings.hfov.unwrap_or(match settings.lens {
+        LensType::Rectilinear => video::PHONE_VIDEO_HFOV,
+        LensType::Fisheye => 120.0,
+    });
+    video::hfov_for(info, long_side)
 }
 
 impl Project {
@@ -266,7 +281,7 @@ impl Project {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         let dir = work_root().join(format!("p{stamp}-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).with_context(|| format!("création de {}", dir.display()))?;
-        Ok(Project { dir, source, images: vec![], proxies: vec![], aligned: None, view: View::default(), current: None, info: None, revision: AtomicUsize::new(0) })
+        Ok(Project { dir, source, images: vec![], proxies: vec![], aligned: None, view: View::default(), current: None, info: None, align_info: None, initial: None, blurred: None, revision: AtomicUsize::new(0) })
     }
 
     fn rev(&self) -> usize {
@@ -299,8 +314,15 @@ impl Project {
             }
             Source::Video { file, info } => {
                 let stats = video::analyze(engine, file, info, settings.range, &ctx.sub(0.0, 0.6))?;
-                let sel = video::select(&stats, SelectOptions { step: settings.video_step, max_frames: settings.max_frames })?;
-                video::extract(engine, file, settings.range, &sel, &src_dir, &ctx.sub(0.6, 0.9))?
+                let geom = FrameGeom::new(info, video_hfov(settings, info), settings.lens == LensType::Fisheye);
+                let sel = video::select(&stats, SelectOptions { step: settings.video_step, max_frames: settings.max_frames }, geom)?;
+                let ori = video::orientations(&stats, geom);
+                let frames = video::extract(engine, file, settings.range, &sel, &src_dir, &ctx.sub(0.6, 0.9))?;
+                // frames come out in index order, like `sel`
+                self.initial = (frames.len() == sel.len()).then(|| sel.iter().map(|&i| ori[i]).collect());
+                let blur = video::motion_blurred(&stats);
+                self.blurred = (frames.len() == sel.len()).then(|| sel.iter().map(|&i| blur[i]).collect());
+                frames
             }
         };
         // proxies for fast previews
@@ -330,20 +352,30 @@ impl Project {
         }
         let (sequential, hfov) = match &self.source {
             Source::Photos { .. } => (false, settings.hfov),
-            Source::Video { info, .. } => {
-                let long_side = settings.hfov.unwrap_or(match settings.lens {
-                    LensType::Rectilinear => video::PHONE_VIDEO_HFOV,
-                    LensType::Fisheye => 120.0,
-                });
-                (true, Some(video::hfov_for(info, long_side)))
-            }
+            Source::Video { info, .. } => (true, Some(video_hfov(settings, info))),
         };
-        let opts = AlignOptions { sequential, lens: settings.lens, hfov, celeste: true };
-        let (pto, info) = align::align(engine, &self.dir.join("align"), &self.images, &opts, ctx)?;
+        let initial = if sequential { self.initial.clone() } else { None };
+        let unreliable: Vec<usize> = match (&self.blurred, sequential) {
+            (Some(b), true) => (0..b.len()).filter(|&i| b[i]).collect(),
+            _ => vec![],
+        };
+        let opts = AlignOptions { sequential, lens: settings.lens, hfov, celeste: true, initial, unreliable };
+        let (pto, mut info) = align::align(engine, &self.dir.join("align"), &self.images, &opts, ctx)?;
+        // video: blurred frames already shown by sharp ones are not rendered
+        if let (Source::Video { info: vinfo, .. }, Some(blur)) = (&self.source, &self.blurred) {
+            let aligned = Pto::load(&pto)?;
+            let ori: Vec<(f64, f64)> = (0..aligned.image_count()).map(|i| (aligned.image_f64(i, "y").unwrap_or(0.0), aligned.image_f64(i, "p").unwrap_or(0.0))).collect();
+            let geom = FrameGeom::new(vinfo, video_hfov(settings, vinfo), settings.lens == LensType::Fisheye);
+            let skip = video::redundant_blurry(&ori, blur, geom);
+            if skip.len() < info.used_images.len() {
+                info.used_images.retain(|i| !skip.contains(i));
+            }
+        }
         self.aligned = Some(pto.clone());
         self.current = Some(pto);
         self.view = View::default();
         self.info = Some(info.clone());
+        self.align_info = Some(info.clone());
         Ok(info)
     }
 
@@ -409,10 +441,12 @@ impl Project {
             pto.save(&path)?;
             self.current = Some(path);
         }
-        // keep the connectivity information of the aligned project
+        // keep the connectivity information of the alignment
         let mut info = align::info_of(&self.current_pto()?)?;
+        let base = self.align_info.clone().unwrap_or(base);
         info.used_images = base.used_images;
         info.unconnected_images = base.unconnected_images;
+        info.approx_images = base.approx_images;
         self.view = view;
         self.info = Some(info.clone());
         Ok(info)

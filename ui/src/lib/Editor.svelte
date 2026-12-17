@@ -229,6 +229,9 @@
       <span class="chip">{info.is360 ? (info.full_sphere ? "Sphère 360°" : "360°") : `${Math.round(info.hfov)}° × ${Math.round(info.vfov)}°`}</span>
       <span class="chip">{projName(info.projection)}</span>
       <span class="chip">{info.used_images.length} images</span>
+      {#if info.approx_images?.length}
+        <span class="chip warn" title="Images floues ou sans détail commun : placées d'après le mouvement de la caméra, des raccords peuvent se voir">{info.approx_images.length} image(s) placée(s) d'après le mouvement</span>
+      {/if}
       {#if info.unconnected_images.length}
         <span class="chip warn" title="Ces images ne recouvrent pas les autres et ont été écartées">{info.unconnected_images.length} image(s) non reliée(s)</span>
       {/if}

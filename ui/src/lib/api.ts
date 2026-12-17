@@ -22,7 +22,7 @@ export interface StitchSettings { lens: LensType; hfov: number | null; range: Ti
 export interface PanoInfo {
   projection: number; hfov: number; vfov: number; width: number; height: number;
   is360: boolean; full_sphere: boolean; image_count: number;
-  used_images: number[]; unconnected_images: number[]; control_points: number;
+  used_images: number[]; unconnected_images: number[]; approx_images: number[]; control_points: number;
 }
 export interface Preview {
   path: string; width: number; height: number; autocrop: NRect; bounds: NRect; coverage: number;
@@ -83,7 +83,7 @@ async function fakeJob(label: string, ms: number) {
 
 const mockInfo: PanoInfo = {
   projection: 1, hfov: 360, vfov: 57, width: 5749, height: 993, is360: true, full_sphere: false,
-  image_count: 15, used_images: [...Array(15).keys()], unconnected_images: [], control_points: 578,
+  image_count: 15, used_images: [...Array(15).keys()], unconnected_images: [], approx_images: [], control_points: 578,
 };
 
 const mockPreview = (): Preview => ({
