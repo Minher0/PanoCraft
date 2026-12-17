@@ -244,6 +244,10 @@ pub struct Project {
 impl Project {
     /// Creates a project from dropped files: one video, or several photos.
     pub fn create(engine: &Engine, files: &[PathBuf]) -> Result<Project> {
+        // tools run from the working folder: relative paths would break
+        // (`std::path::absolute` does not add Windows' \\?\ prefix, unlike canonicalize)
+        let files: Vec<PathBuf> = files.iter().map(|f| std::path::absolute(f).unwrap_or_else(|_| f.clone())).collect();
+        let files = &files[..];
         let videos: Vec<&PathBuf> = files.iter().filter(|p| video::is_video(p)).collect();
         let source = if let Some(v) = videos.first() {
             if files.len() > 1 {
