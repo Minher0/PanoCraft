@@ -73,6 +73,15 @@ cargo run --release -p panocraft-cli -- stitch testdata/sphere/*.jpg -o sphere.j
 
 Pour la complétion IA hors installateur, définissez `ORT_DYLIB_PATH` vers `onnxruntime.dll` ou `libonnxruntime.so`.
 
+## Publier une version
+
+```sh
+python3 scripts/bump-version.py patch   # ou minor, major, ou un numéro : 0.2.0
+git commit -am "Version 0.1.2" && git push origin main
+```
+
+La CI fait le reste. Elle teste, construit l'installateur, puis crée le tag `v<version>` et la release GitHub avec l'installateur. Un push sur `main` sans changement de version ne publie rien.
+
 ## Limites connues
 
 - **Parallaxe :** des sujets proches, photographiés en déplaçant l'appareil, laissent des fantômes. C'est inhérent à l'assemblage par rotation.

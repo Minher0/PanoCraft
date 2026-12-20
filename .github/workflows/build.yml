@@ -97,9 +97,29 @@ jobs:
     runs-on: windows-latest
     needs: [test, ui]
     permissions:
-      contents: write  # publish the installer on tagged releases
+      contents: write  # create the tag and the release
     steps:
       - uses: actions/checkout@v4
+      - name: Release needed?
+        id: rel
+        shell: pwsh
+        run: |
+          # A push on main whose app version has no release yet publishes it:
+          # bump the version (scripts/bump-version.py) and push, nothing else to do.
+          $v = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $tag = "v$v"
+          $exists = git ls-remote --tags origin "refs/tags/$tag"
+          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
+            $tag = "${{ github.ref_name }}"
+            $create = "true"
+          } elseif ("${{ github.ref }}" -eq "refs/heads/main" -and "${{ github.event_name }}" -ne "pull_request" -and -not $exists) {
+            $create = "true"
+          } else {
+            $create = "false"
+          }
+          Write-Host "version $v · tag $tag · release : $create"
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "create=$create" >> $env:GITHUB_OUTPUT
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
@@ -149,10 +169,12 @@ jobs:
           name: windows-test-panoramas
           path: out/
       - name: Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: steps.rel.outputs.create == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          name: PanoCraft ${{ github.ref_name }}
+          tag_name: ${{ steps.rel.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: PanoCraft ${{ steps.rel.outputs.tag }}
           generate_release_notes: true
           body: |
             Installateur Windows 10/11 (64 bits) : téléchargez `PanoCraft_*_x64-setup.exe` ci-dessous.
