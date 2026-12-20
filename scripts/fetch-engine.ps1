@@ -35,36 +35,69 @@ if ((Test-Path $engine) -and -not $Force) {
 if (Test-Path $engine) { Remove-Item -Recurse -Force $engine }
 New-Item -ItemType Directory -Force -Path "$engine\hugin\bin", "$engine\hugin\share\hugin", "$engine\ffmpeg\bin", "$engine\onnxruntime", "$engine\LICENSES" | Out-Null
 
-function Get-File([string]$Url, [string]$Name) {
+function Get-File([string[]]$Urls, [string]$Name, [scriptblock]$Valid = { $true }) {
   $dst = Join-Path $cache $Name
-  if (-not (Test-Path $dst)) {
-    Write-Host "Téléchargement de $Url"
-    for ($i = 1; $i -le 4; $i++) {
+  if ((Test-Path $dst) -and -not (& $Valid $dst)) { Remove-Item -Force $dst }
+  if (Test-Path $dst) { return $dst }
+  foreach ($url in $Urls) {
+    for ($i = 1; $i -le 3; $i++) {
+      Write-Host "Téléchargement de $url"
       try {
-        Invoke-WebRequest -Uri $Url -OutFile "$dst.part" -UserAgent "PanoCraft-build" -MaximumRedirection 10
-        Move-Item -Force "$dst.part" $dst
-        break
+        Invoke-WebRequest -Uri $url -OutFile "$dst.part" -UserAgent "PanoCraft-build" -MaximumRedirection 10
+        if (& $Valid "$dst.part") {
+          Move-Item -Force "$dst.part" $dst
+          return $dst
+        }
+        Write-Host "  contenu inattendu (page de miroir ?), nouvel essai…"
       } catch {
-        if ($i -eq 4) { throw }
-        Write-Host "  nouvel essai ($i)…"
-        Start-Sleep -Seconds (2 * $i)
+        Write-Host "  échec : $($_.Exception.Message)"
       }
+      Remove-Item -Force "$dst.part" -ErrorAction SilentlyContinue
+      Start-Sleep -Seconds (3 * $i)
     }
   }
-  return $dst
+  throw "Téléchargement impossible : $Name"
+}
+
+# An MSI is an OLE compound file: D0 CF 11 E0 A1 B1 1A E1
+$isMsi = {
+  param($f)
+  $b = [byte[]]::new(8)
+  $fs = [System.IO.File]::OpenRead($f)
+  try { [void]$fs.Read($b, 0, 8) } finally { $fs.Dispose() }
+  ($b -join ',') -eq '208,207,17,224,161,177,26,225' -and (Get-Item $f).Length -gt 10MB
+}
+$isZip = {
+  param($f)
+  $b = [byte[]]::new(2)
+  $fs = [System.IO.File]::OpenRead($f)
+  try { [void]$fs.Read($b, 0, 2) } finally { $fs.Dispose() }
+  $b[0] -eq 0x50 -and $b[1] -eq 0x4B
 }
 
 # ---------------------------------------------------------------------------
 # Hugin (+ enblend, verdandi) from the official MSI, via an administrative install
 $major = ($HuginVersion -split '\.')[0..1] -join '.'
-$msi = Get-File "https://downloads.sourceforge.net/project/hugin/hugin/hugin-$major/Hugin-$HuginVersion-win64.msi" "Hugin-$HuginVersion-win64.msi"
+$msiName = "Hugin-$HuginVersion-win64.msi"
+$msiPath = "project/hugin/hugin/hugin-$major/$msiName"
+$msi = Get-File @(
+  "https://downloads.sourceforge.net/$msiPath",
+  "https://master.dl.sourceforge.net/$msiPath",
+  "https://sourceforge.net/projects/hugin/files/hugin/hugin-$major/$msiName/download"
+) $msiName $isMsi
 $extract = Join-Path $cache "hugin-$HuginVersion"
-if (-not (Test-Path $extract)) {
+if (-not (Get-ChildItem -Path $extract -Recurse -Filter cpfind.exe -ErrorAction SilentlyContinue)) {
+  if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
   Write-Host "Extraction du MSI de Hugin…"
-  $p = Start-Process msiexec.exe -ArgumentList @("/a", "`"$msi`"", "/qn", "TARGETDIR=`"$extract`"") -Wait -PassThru
-  if ($p.ExitCode -ne 0) { throw "msiexec a échoué ($($p.ExitCode))" }
+  $log = Join-Path $cache "msiexec.log"
+  $p = Start-Process msiexec.exe -ArgumentList @("/a", "`"$msi`"", "/qn", "TARGETDIR=`"$extract`"", "/L*v", "`"$log`"") -Wait -PassThru
+  if ($p.ExitCode -ne 0) {
+    if (Test-Path $log) { Get-Content $log -Tail 40 | Write-Host }
+    throw "msiexec a échoué ($($p.ExitCode))"
+  }
 }
 $cpfind = Get-ChildItem -Path $extract -Recurse -Filter cpfind.exe | Select-Object -First 1
+if (-not $cpfind) { Get-ChildItem -Path $extract -Recurse -Depth 3 | Select-Object -First 40 | ForEach-Object { Write-Host "  $($_.FullName)" } }
 if (-not $cpfind) { throw "cpfind.exe introuvable dans le MSI de Hugin" }
 $hbin = $cpfind.DirectoryName
 $tools = "pto_gen", "cpfind", "cpclean", "linefind", "autooptimiser", "pano_modify", "nona", "enblend", "enfuse", "verdandi", "checkpto", "pto_var", "pto_lensstack", "align_image_stack", "celeste_standalone"
@@ -98,7 +131,7 @@ $rel = Invoke-RestMethod -Uri $relUrl -Headers $headers
 $asset = $rel.assets | Where-Object { $_.name -like "ffmpeg-*-essentials_build.zip" } | Select-Object -First 1
 if (-not $asset) { throw "Archive ffmpeg essentials introuvable dans la version $($rel.tag_name)" }
 Write-Host "ffmpeg : $($asset.name) (version stable $($rel.tag_name))"
-$ffZip = Get-File $asset.browser_download_url $asset.name
+$ffZip = Get-File @($asset.browser_download_url) $asset.name $isZip
 $ffDir = Join-Path $cache "ffmpeg"
 if (Test-Path $ffDir) { Remove-Item -Recurse -Force $ffDir }
 Expand-Archive -Path $ffZip -DestinationPath $ffDir
@@ -112,7 +145,7 @@ Set-Content -Path "$engine\LICENSES\ffmpeg-SOURCE.txt" -Value "FFmpeg $($rel.tag
 # ONNX Runtime (DirectML) + DirectML, from NuGet
 function Expand-Nupkg([string]$Id, [string]$Version) {
   $lower = $Id.ToLower()
-  $pkg = Get-File "https://api.nuget.org/v3-flatcontainer/$lower/$Version/$lower.$Version.nupkg" "$lower.$Version.zip"
+  $pkg = Get-File @("https://api.nuget.org/v3-flatcontainer/$lower/$Version/$lower.$Version.nupkg") "$lower.$Version.zip" $isZip
   $dir = Join-Path $cache "$lower.$Version"
   if (-not (Test-Path $dir)) { Expand-Archive -Path $pkg -DestinationPath $dir }
   return $dir
