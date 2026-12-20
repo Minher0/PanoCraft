@@ -147,14 +147,28 @@ function Expand-Nupkg([string]$Id, [string]$Version) {
   $lower = $Id.ToLower()
   $pkg = Get-File @("https://api.nuget.org/v3-flatcontainer/$lower/$Version/$lower.$Version.nupkg") "$lower.$Version.zip" $isZip
   $dir = Join-Path $cache "$lower.$Version"
-  if (-not (Test-Path $dir)) { Expand-Archive -Path $pkg -DestinationPath $dir }
+  if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  [System.IO.Compression.ZipFile]::ExtractToDirectory([string]$pkg, $dir)
   return $dir
 }
+
+# Finds `$File` in an extracted package under a folder matching `$Where` (e.g. win-x64).
+function Find-InPackage([string]$Dir, [string]$File, [string]$Where) {
+  $hit = Get-ChildItem -Path $Dir -Recurse -Filter $File | Where-Object { $_.FullName -match $Where } | Select-Object -First 1
+  if (-not $hit) {
+    Write-Host "Contenu de $Dir :"
+    Get-ChildItem -Path $Dir -Recurse -File | Select-Object -First 60 | ForEach-Object { Write-Host "  $($_.FullName)" }
+    throw "$File ($Where) introuvable dans $Dir"
+  }
+  return $hit.FullName
+}
+
 $ort = Expand-Nupkg "Microsoft.ML.OnnxRuntime.DirectML" $OnnxRuntimeVersion
-Copy-Item "$ort\runtimes\win-x64\native\onnxruntime.dll" "$engine\onnxruntime\"
+Copy-Item (Find-InPackage $ort "onnxruntime.dll" "win-x64") "$engine\onnxruntime\"
 Get-ChildItem -Path $ort -Include LICENSE*, ThirdPartyNotices* -Recurse | Select-Object -First 2 | ForEach-Object { Copy-Item $_.FullName "$engine\LICENSES\onnxruntime-$($_.Name).txt" }
 $dml = Expand-Nupkg "Microsoft.AI.DirectML" $DirectMLVersion
-Copy-Item "$dml\bin\x64-win\DirectML.dll" "$engine\onnxruntime\"
+Copy-Item (Find-InPackage $dml "DirectML.dll" "x64-win") "$engine\onnxruntime\"
 Get-ChildItem -Path $dml -Include LICENSE*, ThirdPartyNotices* -Recurse | Select-Object -First 2 | ForEach-Object { Copy-Item $_.FullName "$engine\LICENSES\directml-$($_.Name).txt" }
 
 Set-Content -Path "$engine\LICENSES\lama.txt" -Value "Edge completion model: LaMa (Resolution-robust Large Mask Inpainting), Apache-2.0, https://github.com/advimman/lama — ONNX export by Carve: https://huggingface.co/Carve/LaMa-ONNX (downloaded on first use)."
