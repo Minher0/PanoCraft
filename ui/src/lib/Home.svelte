@@ -47,7 +47,8 @@
 
   {#if missing.length}
     <div class="warn" role="alert">
-      Moteur incomplet : {missing.join(", ")} introuvable(s). Réinstallez PanoCraft.
+      Moteur incomplet : {missing.join(", ")} introuvable(s). Un antivirus l'a peut-être mis en quarantaine :
+      autorisez-le dans Sécurité Windows › Protection contre les virus › Historique de protection, puis réinstallez PanoCraft.
     </div>
   {/if}
   {#if status}

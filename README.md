@@ -55,7 +55,7 @@ Les outils Hugin sont appelés comme programmes séparés. Ils travaillent dans 
 Prérequis Windows : Rust (stable), Node 22, PowerShell 7.
 
 ```powershell
-pwsh scripts/fetch-engine.ps1          # télécharge Hugin, ffmpeg (LGPL), ONNX Runtime DirectML → engine/
+pwsh scripts/fetch-engine.ps1          # télécharge Hugin, ffmpeg (stable), ONNX Runtime DirectML → engine/
 cd ui; npm ci; cd ..
 ./ui/node_modules/.bin/tauri dev       # lancer en développement
 ./ui/node_modules/.bin/tauri build     # installateur → target/release/bundle/nsis/
@@ -88,6 +88,6 @@ PanoCraft est distribué sous **GPL-3.0-or-later** (voir `LICENSE`). Composants 
 | Composant | Licence |
 |---|---|
 | Hugin, enblend/enfuse | GPL-2.0-or-later |
-| FFmpeg (build LGPL) | LGPL-2.1-or-later |
+| FFmpeg (build stable « essentials » de Gyan) | GPL-3.0 |
 | ONNX Runtime, DirectML | MIT, licence DirectML de Microsoft |
 | Modèle LaMa (téléchargé au premier usage) | Apache-2.0 |

@@ -4,7 +4,7 @@
 
     engine/hugin/bin        Hugin command line tools + enblend/verdandi (from the official MSI)
     engine/hugin/share      Hugin data (Celeste sky model)
-    engine/ffmpeg/bin       ffmpeg.exe (LGPL build)
+    engine/ffmpeg/bin       ffmpeg.exe (stable "essentials" build)
     engine/onnxruntime      onnxruntime.dll (DirectML build) + DirectML.dll
     engine/LICENSES         licences of everything above
 
@@ -14,7 +14,7 @@
 #>
 param(
   [string]$HuginVersion = "2025.0.1",
-  [string]$FfmpegRelease = "n7.1",
+  [string]$FfmpegVersion = "",   # empty = latest stable release
   [string]$OnnxRuntimeVersion = "1.24.4",
   [string]$DirectMLVersion = "1.15.4",
   [switch]$Force
@@ -88,24 +88,25 @@ Get-ChildItem -Path $extract -Recurse -Include COPYING*, LICENSE*, AUTHORS* -Err
 Set-Content -Path "$engine\LICENSES\hugin\SOURCE.txt" -Value "Hugin $HuginVersion (GPL-2.0-or-later) and enblend/enfuse (GPL-2.0-or-later).`r`nSource code: https://sourceforge.net/projects/hugin/files/hugin/hugin-$major/ and https://sourceforge.net/projects/enblend/"
 
 # ---------------------------------------------------------------------------
-# ffmpeg (LGPL, static) from BtbN's builds — asset names change over time, so ask the API
+# ffmpeg: Gyan's *stable* "essentials" build (the one winget installs). A widely
+# distributed release has a known reputation; nightly builds (new binary every
+# day) get blocked by antivirus software while the installer writes them.
 $headers = @{ "User-Agent" = "PanoCraft-build" }
 if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $env:GITHUB_TOKEN" }
-$rel = Invoke-RestMethod -Uri "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest" -Headers $headers
-$assets = $rel.assets | Where-Object { $_.name -like "*win64-lgpl*.zip" -and $_.name -notlike "*shared*" }
-$asset = $assets | Where-Object { $_.name -like "ffmpeg-$FfmpegRelease*" } | Select-Object -First 1
-if (-not $asset) { $asset = $assets | Select-Object -First 1 }
-if (-not $asset) { throw "Aucune archive ffmpeg win64 LGPL trouvée" }
-Write-Host "ffmpeg : $($asset.name)"
+$relUrl = if ($FfmpegVersion) { "https://api.github.com/repos/GyanD/codexffmpeg/releases/tags/$FfmpegVersion" } else { "https://api.github.com/repos/GyanD/codexffmpeg/releases/latest" }
+$rel = Invoke-RestMethod -Uri $relUrl -Headers $headers
+$asset = $rel.assets | Where-Object { $_.name -like "ffmpeg-*-essentials_build.zip" } | Select-Object -First 1
+if (-not $asset) { throw "Archive ffmpeg essentials introuvable dans la version $($rel.tag_name)" }
+Write-Host "ffmpeg : $($asset.name) (version stable $($rel.tag_name))"
 $ffZip = Get-File $asset.browser_download_url $asset.name
 $ffDir = Join-Path $cache "ffmpeg"
 if (Test-Path $ffDir) { Remove-Item -Recurse -Force $ffDir }
 Expand-Archive -Path $ffZip -DestinationPath $ffDir
 $ffexe = Get-ChildItem -Path $ffDir -Recurse -Filter ffmpeg.exe | Select-Object -First 1
 Copy-Item $ffexe.FullName "$engine\ffmpeg\bin\"
-$ffl = Get-ChildItem -Path $ffDir -Recurse -Filter LICENSE.txt | Select-Object -First 1
+$ffl = Get-ChildItem -Path $ffDir -Recurse -Include LICENSE, LICENSE.txt | Select-Object -First 1
 if ($ffl) { Copy-Item $ffl.FullName "$engine\LICENSES\ffmpeg-LICENSE.txt" }
-Set-Content -Path "$engine\LICENSES\ffmpeg-SOURCE.txt" -Value "FFmpeg ($FfmpegRelease, LGPL-2.1-or-later build by BtbN). Source: https://github.com/FFmpeg/FFmpeg and https://github.com/BtbN/FFmpeg-Builds"
+Set-Content -Path "$engine\LICENSES\ffmpeg-SOURCE.txt" -Value "FFmpeg $($rel.tag_name) (GPL-3.0 'essentials' build by Gyan Doshi). Source: https://github.com/FFmpeg/FFmpeg , build: https://www.gyan.dev/ffmpeg/builds/ , https://github.com/GyanD/codexffmpeg"
 
 # ---------------------------------------------------------------------------
 # ONNX Runtime (DirectML) + DirectML, from NuGet
