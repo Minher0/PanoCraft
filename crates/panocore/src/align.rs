@@ -123,9 +123,12 @@ fn file_name(p: &Path) -> String {
 fn run_cpfind(engine: &Engine, dir: &Path, extra: &[String], input: &str, output: &str, n_images: usize, ctx: &JobCtx) -> Result<()> {
     let mut a = extra.to_vec();
     a.extend(args(&["-o", output, input]));
-    let expected_pairs = (n_images.max(2) * 2) as f32;
+    // pairs to compare: known with --linearmatch, else guessed (n × 9 at most seen)
+    let reach = extra.iter().find_map(|x| x.strip_prefix("--linearmatchlen=")).and_then(|v| v.parse::<usize>().ok());
     let (mut analyzed, mut pairs) = (0usize, 0usize);
-    ctx.report("match", "Recherche des points communs…", 0.0);
+    // looking at the images takes most of the time
+    const LOOK: f32 = 0.7;
+    ctx.report("match", "Recherche des repères…", 0.0);
     engine.run("cpfind", &a, dir, ctx, &mut |l| {
         if l.contains("Analyzing image") {
             analyzed += 1;
@@ -134,8 +137,16 @@ fn run_cpfind(engine: &Engine, dir: &Path, extra: &[String], input: &str, output
         } else {
             return;
         }
-        let p = 0.5 * analyzed as f32 / n_images.max(1) as f32 + 0.5 * (pairs as f32 / expected_pairs).min(0.95);
-        ctx.report("match", "Recherche des points communs…", p);
+        if pairs == 0 {
+            // the images just announced are being looked at, a few at a time
+            ctx.sub(0.0, LOOK).count("match", "Recherche des repères…", analyzed.saturating_sub(1), n_images, "images");
+            return;
+        }
+        let share = |k: usize| match reach {
+            Some(len) => (k as f32 / (n_images * len) as f32).min(1.0),
+            None => 1.0 - (-(k as f32) / (n_images as f32 * 4.0)).exp(),
+        };
+        ctx.sub(LOOK, 1.0).detail("match", "Comparaison des images…", format!("{pairs} paires comparées"), share(pairs), share(pairs + 1));
     })
 }
 
@@ -211,17 +222,20 @@ fn run_cpfind_among(engine: &Engine, dir: &Path, extra: &[String], input: &str, 
 /// optimisation wanders far from it (false matches in a featureless sky can
 /// shrink it to half), only the positions are optimised.
 fn optimise(engine: &Engine, dir: &Path, input: &str, output: &str, fov: Option<f64>, photometric: bool, ctx: &JobCtx) -> Result<()> {
-    ctx.report("optimize", "Alignement des images…", 0.0);
+    ctx.report("align", "Alignement des images…", 0.0);
+    let n = Pto::load(&dir.join(input))?.image_count();
     let run = |mode: &str| -> Result<()> {
-        let mut it = 0f32;
+        // the images are added one by one, each time a little slower; then the lens
+        let (mut passes, expected) = (0usize, (n as f32 * 1.6).max(4.0));
         let mut a = args(&[mode, "-l", "-s", "-o", output, input]);
         if photometric {
             a.insert(1, "-m".into());
         }
         engine.run("autooptimiser", &a, dir, ctx, &mut |l| {
-            if l.starts_with("Iteration") {
-                it += 1.0;
-                ctx.report("optimize", "Alignement des images…", 1.0 - 1.0 / (1.0 + it / 60.0));
+            if l.contains("Optimizing Variables") {
+                passes += 1;
+                let share = |k: usize| 1.0 - (-2.5 * (k as f32 / expected).powi(2)).exp();
+                ctx.detail("align", "Alignement des images…", format!("passe {passes}"), share(passes - 1), share(passes));
             }
         })
     };
@@ -285,7 +299,15 @@ pub fn align(engine: &Engine, dir: &Path, images: &[PathBuf], opts: &AlignOption
         }
         v
     };
-    let (w_cp, w_opt) = if opts.sequential { (0.35, 0.5) } else { (0.6, 0.85) };
+    // shares of the time: matches first, by far
+    let (w_cp, w_opt) = match (opts.sequential, opts.recorded, initial.is_some()) {
+        (false, ..) => (0.75, 0.93),
+        (true, true, _) => (0.8, 0.93),
+        (true, false, true) => (0.75, 0.88),
+        (true, false, false) => (0.4, 0.5),
+    };
+    // second pass over the sequence, when there is one
+    let w_again = if initial.is_some() { 0.93 } else { 0.85 };
     let fov_guard = if opts.sequential { opts.hfov } else { None };
     let mut groups;
     // images placed from the motion only: not worth looking for their matches
@@ -355,7 +377,7 @@ pub fn align(engine: &Engine, dir: &Path, images: &[PathBuf], opts: &AlignOption
     // 3. clean + verticals + optimise
     ctx.check()?;
     engine.run("cpclean", &args(&["-o", "p2.pto", "p1.pto"]), dir, ctx, &mut |_| {})?;
-    ctx.report("optimize", "Détection des verticales…", w_cp + 0.05);
+    ctx.report("align", "Détection des verticales…", w_cp + 0.05);
     if engine.run("linefind", &args(&["-o", "p3.pto", "p2.pto"]), dir, ctx, &mut |_| {}).is_err() {
         std::fs::copy(dir.join("p2.pto"), dir.join("p3.pto"))?;
     }
@@ -376,12 +398,12 @@ pub fn align(engine: &Engine, dir: &Path, images: &[PathBuf], opts: &AlignOption
                 pto.save(&dir.join("p4.pto"))?;
             }
         }
-        let ok = run_cpfind(engine, dir, &celeste(args(&["--prealigned"])), "p4.pto", "p5.pto", n, &ctx.sub(w_opt, 0.75)).is_ok()
+        let ok = run_cpfind(engine, dir, &celeste(args(&["--prealigned"])), "p4.pto", "p5.pto", n, &ctx.sub(w_opt, w_again)).is_ok()
             && merge_control_points(&dir.join("p5.pto"), &dir.join("p4.pto")).is_ok()
             && initial.map_or(true, |init| drop_inconsistent(&dir.join("p5.pto"), init, opts).is_ok())
             && (initial.is_none() || opts.unreliable.is_empty() || drop_control_points(&dir.join("p5.pto"), &opts.unreliable).is_ok())
             && engine.run("cpclean", &args(&["-o", "p6.pto", "p5.pto"]), dir, ctx, &mut |_| {}).is_ok()
-            && optimise(engine, dir, "p6.pto", "p7.pto", fov_guard, false, &ctx.sub(0.75, 0.92)).is_ok();
+            && optimise(engine, dir, "p6.pto", "p7.pto", fov_guard, false, &ctx.sub(w_again, 0.95)).is_ok();
         // keep it only if it did not wreck the alignment (hand-held video: little roll)
         if ok && plausible(&Pto::load(&dir.join("p4.pto"))?, &Pto::load(&dir.join("p7.pto"))?) {
             last = "p7.pto".into();
@@ -399,11 +421,11 @@ pub fn align(engine: &Engine, dir: &Path, images: &[PathBuf], opts: &AlignOption
     }
 
     // 5. output parameters
-    ctx.report("optimize", "Redressement…", 0.95);
+    ctx.report("align", "Redressement…", 0.95);
     if opts.sequential {
         // brightness and tint, now that every frame is in place
         let mut pto = Pto::load(&dir.join(&last))?;
-        ctx.report("optimize", "Harmonisation des couleurs…", 0.93);
+        ctx.report("align", "Harmonisation des couleurs…", 0.96);
         let mut in_place = pto.connected_groups().into_iter().next().unwrap_or_default();
         in_place.extend(placed.iter().copied().filter(|i| !in_place.contains(i)).collect::<Vec<_>>());
         crate::exposure::balance(&mut pto, images, &in_place, opts.lens == LensType::Fisheye)?;
@@ -420,7 +442,7 @@ pub fn align(engine: &Engine, dir: &Path, images: &[PathBuf], opts: &AlignOption
     }
     let out = dir.join("aligned.pto");
     let info = finalize(engine, dir, "p8.pto", &out, &placed, ctx)?;
-    ctx.report("optimize", "Alignement terminé", 1.0);
+    ctx.report("align", "Alignement terminé", 1.0);
     Ok((out, info))
 }
 

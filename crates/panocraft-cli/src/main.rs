@@ -107,6 +107,7 @@ fn stitch(engine: &Engine, args: &[String]) -> Result<()> {
     let mut quality = 92u8;
     let mut preview_out: Option<PathBuf> = None;
     let mut keep = false;
+    let mut sphere = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -129,6 +130,8 @@ fn stitch(engine: &Engine, args: &[String]) -> Result<()> {
             "--step" => settings.video_step = parse(it.next(), a)?,
             "--preview" => preview_out = Some(PathBuf::from(it.next().ok_or_else(|| anyhow!("--preview sans fichier"))?)),
             "--keep" => keep = true,
+            // previews as the app makes them: one blended sphere, then views of it
+            "--sphere" => sphere = true,
             s if s.starts_with('-') => bail!("option inconnue : {s}\n\n{USAGE}"),
             s => inputs.push(PathBuf::from(s)),
         }
@@ -143,7 +146,7 @@ fn stitch(engine: &Engine, args: &[String]) -> Result<()> {
         let mut l = last.lock().unwrap();
         let pct = (e.progress * 100.0) as i32;
         if l.0 != e.label || pct >= l.1 + 5 {
-            eprintln!("[{:6.1}s] {:3}%  {}", t0.elapsed().as_secs_f32(), pct, e.label);
+            eprintln!("[{:6.1}s] {:3}%  {:9} {} {}", t0.elapsed().as_secs_f32(), pct, e.stage, e.label, e.detail);
             *l = (e.label.clone(), pct);
         }
     });
@@ -175,6 +178,9 @@ fn stitch(engine: &Engine, args: &[String]) -> Result<()> {
         "aligné : projection {} · {:.0}°×{:.0}° · {}×{} · 360°={} sphère={} · {} points · non reliées : {:?} · placées d'après le mouvement : {:?} · rendues : {}",
         info.projection, info.hfov, info.vfov, info.width, info.height, info.is360, info.full_sphere, info.control_points, info.unconnected_images, info.approx_images, info.used_images.len()
     );
+    if sphere {
+        project.prepare_views(engine, 2200, &ctx.sub(0.59, 0.6))?;
+    }
     if view != View::default() {
         let i = project.set_view(engine, view, &ctx.sub(0.6, 0.62))?;
         eprintln!("vue : projection {} · {:.0}°×{:.0}° · {}×{}", i.projection, i.hfov, i.vfov, i.width, i.height);

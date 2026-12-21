@@ -212,18 +212,18 @@ pub fn analyze(engine: &Engine, path: &Path, info: &VideoInfo, range: TimeRange,
     }
     let clip = Clip { w, h, data, len: n };
 
-    ctx.report("video", "Mesure du champ de vision…", 0.6);
+    ctx.report("track", "Mesure du champ de vision…", 0.6);
     let measured = if hfov.is_none() && n >= 10 { motion::estimate_hfov(&clip, fisheye) } else { None };
     ctx.check()?;
     let hfov_used = hfov.or(measured).unwrap_or_else(|| hfov_for(info, if fisheye { 120.0 } else { PHONE_VIDEO_HFOV }));
     let lens = Lens::new(fisheye, hfov_used, w as f64, h as f64);
 
     let tracking = ctx.sub(0.7, 0.85);
-    let mut track = motion::track(&clip, lens, &|p| tracking.report("video", "Suivi du mouvement de la caméra…", p));
+    let mut track = motion::track(&clip, lens, &|p| tracking.count("track", "Suivi du mouvement de la caméra…", (p * n as f32) as usize, n, "images"));
     ctx.check()?;
     // a few % off on the field of view and a full turn drifts by 20°: measure
     // it again on frames far apart, now that the motion is known
-    ctx.report("video", "Mesure du champ de vision…", 0.85);
+    ctx.report("track", "Mesure du champ de vision…", 0.85);
     let mut hfov_used = hfov_used;
     let mut lens = lens;
     let mut measured = measured.is_some();
@@ -232,7 +232,7 @@ pub fn analyze(engine: &Engine, path: &Path, info: &VideoInfo, range: TimeRange,
             hfov_used = f;
             lens = Lens::new(fisheye, f, w as f64, h as f64);
             let tracking = ctx.sub(0.88, 1.0);
-            track = motion::track(&clip, lens, &|p| tracking.report("video", "Suivi du mouvement de la caméra…", p));
+            track = motion::track(&clip, lens, &|p| tracking.count("track", "Suivi du mouvement de la caméra…", (p * n as f32) as usize, n, "images"));
         }
         measured = true;
     }
@@ -265,7 +265,7 @@ pub fn analyze(engine: &Engine, path: &Path, info: &VideoInfo, range: TimeRange,
             stretch: stretch[i],
         })
         .collect();
-    ctx.report("video", "Suivi du mouvement de la caméra…", 1.0);
+    ctx.report("track", "Suivi du mouvement de la caméra…", 1.0);
     Ok(Motion { frames, hfov: hfov_used, hfov_measured: measured, recorded, lens })
 }
 
@@ -353,7 +353,7 @@ fn decode_small(engine: &Engine, path: &Path, range: TimeRange, w: usize, h: usi
         sharpness.push(laplacian_variance(&buf, w, h));
         data.extend_from_slice(&buf);
         if sharpness.len() % 10 == 0 {
-            ctx.report("video", "Lecture de la vidéo…", (sharpness.len() * every) as f32 / expected as f32);
+            ctx.count("read", "Lecture de la vidéo…", sharpness.len() * every, (expected as usize).max(1), "images");
         }
     }
     let status = child.wait()?;
@@ -693,7 +693,7 @@ pub fn extract(engine: &Engine, path: &Path, range: TimeRange, frames: &[usize],
         Ok(())
     };
     clear()?;
-    ctx.report("video", "Extraction des images…", 0.0);
+    ctx.report("extract", "Extraction des images…", 0.0);
     if let Some(times) = times.filter(|t| t.len() == frames.len() && t.iter().all(|x| x.is_finite())) {
         match extract_by_seeking(engine, path, range, times, fps, out_dir, ctx) {
             Ok(out) => return Ok(out),
@@ -714,7 +714,7 @@ pub fn extract(engine: &Engine, path: &Path, range: TimeRange, frames: &[usize],
         // -progress reports the number of *output* frames; good enough as a hint
         if let Some(v) = l.strip_prefix("frame=") {
             if let Ok(f) = v.trim().parse::<f32>() {
-                ctx.report("video", "Extraction des images…", f / frames.len().max(1) as f32);
+                ctx.count("extract", "Extraction des images…", f as usize, frames.len(), "images");
             }
         }
     })?;
@@ -722,7 +722,7 @@ pub fn extract(engine: &Engine, path: &Path, range: TimeRange, frames: &[usize],
     if out.len() < 2 {
         bail!("L'extraction des images de la vidéo a échoué.");
     }
-    ctx.report("video", "Extraction des images…", 1.0);
+    ctx.report("extract", "Extraction des images…", 1.0);
     Ok(out)
 }
 
@@ -770,7 +770,7 @@ fn extract_by_seeking(engine: &Engine, path: &Path, range: TimeRange, times: &[f
                 bail!("image {k} non extraite");
             }
             let d = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            ctx.report("video", "Extraction des images…", d as f32 / times.len() as f32);
+            ctx.count("extract", "Extraction des images…", d, times.len(), "images");
             Ok(())
         })
     })?;
@@ -778,7 +778,7 @@ fn extract_by_seeking(engine: &Engine, path: &Path, range: TimeRange, times: &[f
     if out.len() != times.len() {
         bail!("extraction incomplète");
     }
-    ctx.report("video", "Extraction des images…", 1.0);
+    ctx.report("extract", "Extraction des images…", 1.0);
     Ok(out)
 }
 

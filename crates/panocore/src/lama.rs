@@ -3,6 +3,13 @@
 //! ONNX Runtime is loaded dynamically (`onnxruntime.dll` shipped next to the
 //! app, DirectML build on Windows so any DX12 GPU is used, CPU otherwise).
 //! The 200 MB model is downloaded on first use and verified by SHA-256.
+//!
+//! The downloaded file only provides the weights. Its own graph spells out
+//! Fourier transforms as products of 5-dimensional tensors, which DirectML
+//! refuses (error 80070057 on the first one). The graph shipped with PanoCraft
+//! (`assets/lama_graph.onnx`, made by `scripts/lama_graph.py`) computes the
+//! same thing with ordinary matrix products, and reads the weights from the
+//! downloaded file. It is also twice as fast on a processor.
 
 use crate::fill::{Inpainter, TILE};
 use crate::job::JobCtx;
@@ -79,54 +86,140 @@ fn environment(ort_lib: &Path) -> Result<&'static ort::environment::Environment>
     r.as_ref().map_err(|e| anyhow!("ONNX Runtime indisponible ({}) : {e}", ort_lib.display()))
 }
 
+/// Graph of the model; the weights are in [`MODEL_FILE`], next to it.
+static GRAPH: &[u8] = include_bytes!("../assets/lama_graph.onnx");
+
+/// Writes the graph next to the weights and returns its path.
+fn install_graph(model: &Path) -> Result<PathBuf> {
+    let path = model.with_file_name("lama_graph.onnx");
+    if std::fs::read(&path).map_or(true, |b| b != GRAPH) {
+        std::fs::write(&path, GRAPH).with_context(|| format!("écriture de {}", path.display()))?;
+    }
+    Ok(path)
+}
+
 pub struct Lama {
     session: Session,
     pub device: String,
+    ort_lib: PathBuf,
+    model: PathBuf,
 }
+
+const CPU: &str = "processeur";
 
 impl Lama {
     /// Loads the model. `ort_lib`: path of onnxruntime.dll / libonnxruntime.so.
+    /// The graphics card is used if it proves able to run it.
     pub fn load(ort_lib: &Path, model: &Path) -> Result<Lama> {
+        #[cfg(windows)]
+        if let Ok(l) = Lama::on_gpu(ort_lib, model) {
+            return Ok(l);
+        }
+        Lama::on_cpu(ort_lib, model)
+    }
+
+    #[cfg(windows)]
+    fn on_gpu(ort_lib: &Path, model: &Path) -> Result<Lama> {
+        let session = Session::builder(environment(ort_lib)?)
+            .map_err(|e| anyhow!("{e}"))?
+            .with_memory_pattern(false)
+            .map_err(|e| anyhow!("{e}"))?
+            .with_execution_providers([ort::ep::DirectML::default().build().error_on_failure()])
+            .map_err(|e| anyhow!("{e}"))?
+            .commit_from_file(install_graph(model)?)
+            .map_err(|e| anyhow!("{e}"))?;
+        let mut l = Lama { session, device: "carte graphique".into(), ort_lib: ort_lib.into(), model: model.into() };
+        // a driver can accept the model and fail (or answer nonsense) afterwards
+        l.try_out()?;
+        Ok(l)
+    }
+
+    fn on_cpu(ort_lib: &Path, model: &Path) -> Result<Lama> {
         let env = environment(ort_lib)?;
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        #[cfg(windows)]
-        {
-            let gpu = Session::builder(env)
+        let open = |file: &Path| -> Result<Session> {
+            Session::builder(env)
                 .map_err(|e| anyhow!("{e}"))?
-                .with_execution_providers([ort::ep::DirectML::default().build().error_on_failure()])
+                .with_intra_threads(threads)
+                .map_err(|e| anyhow!("{e}"))?
+                .commit_from_file(file)
                 .map_err(|e| anyhow!("{e}"))
-                .and_then(|mut b| b.commit_from_file(model).map_err(|e| anyhow!("{e}")));
-            if let Ok(session) = gpu {
-                return Ok(Lama { session, device: "GPU (DirectML)".into() });
-            }
+                .with_context(|| format!("chargement du modèle {}", file.display()))
+        };
+        // the downloaded file works by itself on a processor
+        let session = install_graph(model).and_then(|g| open(&g)).or_else(|_| open(model))?;
+        Ok(Lama { session, device: CPU.into(), ort_lib: ort_lib.into(), model: model.into() })
+    }
+
+    /// Runs the model on a small known picture and checks the answer.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn try_out(&mut self) -> Result<()> {
+        let hole = |i: usize| (200..300).contains(&(i % TILE)) && (200..300).contains(&(i / TILE));
+        let mask: Vec<f32> = (0..TILE * TILE).map(|i| hole(i) as u8 as f32).collect();
+        let rgb: Vec<f32> = (0..3 * TILE * TILE).map(|i| if hole(i % (TILE * TILE)) { 0.0 } else { 0.3 + 0.4 * (i % TILE) as f32 / TILE as f32 }).collect();
+        let out = self.run(&rgb, &mask)?;
+        // the picture itself comes back unchanged, and the hole looks like it
+        let good = out.len() == rgb.len() && out.iter().enumerate().all(|(i, v)| if hole(i % (TILE * TILE)) { (0.1..0.9).contains(v) } else { (v - rgb[i]).abs() < 0.02 });
+        if !good {
+            bail!("réponse incohérente");
         }
-        let session = Session::builder(env)
-            .map_err(|e| anyhow!("{e}"))?
-            .with_intra_threads(threads)
-            .map_err(|e| anyhow!("{e}"))?
-            .commit_from_file(model)
-            .map_err(|e| anyhow!("{e}"))
-            .with_context(|| format!("chargement du modèle {}", model.display()))?;
-        Ok(Lama { session, device: "CPU".into() })
+        Ok(())
+    }
+
+    fn run(&mut self, rgb: &[f32], mask: &[f32]) -> Result<Vec<f32>> {
+        let image = Tensor::from_array(([1usize, 3, TILE, TILE], rgb.to_vec())).map_err(|e| anyhow!("{e}"))?;
+        let m = Tensor::from_array(([1usize, 1, TILE, TILE], mask.to_vec())).map_err(|e| anyhow!("{e}"))?;
+        let outputs = self.session.run(ort::inputs!["image" => image, "mask" => m]).map_err(|e| anyhow!("inférence LaMa : {e}"))?;
+        let (_, data) = outputs[0].try_extract_tensor::<f32>().map_err(|e| anyhow!("{e}"))?;
+        if data.iter().any(|v| !v.is_finite()) {
+            bail!("inférence LaMa : résultat invalide");
+        }
+        // this export outputs 0..255
+        Ok(data.iter().map(|v| (v / 255.0).clamp(0.0, 1.0)).collect())
     }
 }
 
 impl Inpainter for Lama {
     fn inpaint(&mut self, rgb: &[f32], mask: &[f32]) -> Result<Vec<f32>> {
-        let image = Tensor::from_array(([1usize, 3, TILE, TILE], rgb.to_vec())).map_err(|e| anyhow!("{e}"))?;
-        let m = Tensor::from_array(([1usize, 1, TILE, TILE], mask.to_vec())).map_err(|e| anyhow!("{e}"))?;
-        let outputs = self.session.run(ort::inputs!["image" => image, "mask" => m]).map_err(|e| anyhow!("inférence LaMa : {e}"))?;
-        let (_, data) = outputs[0].try_extract_tensor::<f32>().map_err(|e| anyhow!("{e}"))?;
-        // this export outputs 0..255
-        Ok(data.iter().map(|v| (v / 255.0).clamp(0.0, 1.0)).collect())
+        match self.run(rgb, mask) {
+            Err(_) if self.device != CPU => {
+                // memory full, driver restarted…: slower, but it works
+                *self = Lama::on_cpu(&self.ort_lib, &self.model)?;
+                self.run(rgb, mask)
+            }
+            r => r,
+        }
     }
 
     fn max_work_size(&self) -> u32 {
-        // ~3 s per tile on a CPU: keep exports reasonable
-        if self.device == "CPU" {
+        // a second or two per tile on a processor: keep exports reasonable
+        if self.device == CPU {
             640
         } else {
             1024
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs the model and ONNX Runtime (`ORT_DYLIB_PATH`): skipped without them.
+    #[test]
+    fn graph_matches_the_downloaded_model() {
+        let Some(lib) = std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from).filter(|p| p.is_file()) else { return };
+        if !model_available() {
+            return;
+        }
+        let model = model_path();
+        let mut ours = Lama::on_cpu(&lib, &model).unwrap();
+        ours.try_out().unwrap();
+        let mut theirs = Lama { session: Session::builder(environment(&lib).unwrap()).unwrap().commit_from_file(&model).unwrap(), device: CPU.into(), ort_lib: lib, model };
+        let hole = |i: usize| i / TILE < 50 || (100..240).contains(&(i % TILE)) && (150..260).contains(&(i / TILE));
+        let mask: Vec<f32> = (0..TILE * TILE).map(|i| hole(i) as u8 as f32).collect();
+        let rgb: Vec<f32> = (0..3 * TILE * TILE).map(|i| if hole(i % (TILE * TILE)) { 0.0 } else { 0.5 + 0.4 * ((i % TILE) as f32 * 0.07).sin() * ((i / TILE) as f32 * 0.011).cos() }).collect();
+        let (a, b) = (ours.run(&rgb, &mask).unwrap(), theirs.run(&rgb, &mask).unwrap());
+        assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 0.004));
     }
 }

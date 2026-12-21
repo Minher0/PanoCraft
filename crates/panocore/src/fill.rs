@@ -1,17 +1,20 @@
-//! Completion of empty panorama borders ("auto-complete").
+//! Completion of the empty parts of a panorama: borders and holes.
 //!
 //! Two engines share the same masking/compositing code:
 //! * `Fast`: push-pull interpolation (smooth, instantaneous, no model needed);
 //! * `Ai`: an [`Inpainter`] (LaMa) applied on 512×512 tiles at a working
 //!   resolution, then upscaled. 360° panoramas are padded with wrapped content
 //!   so both ends match, and the poles of full spheres are completed in a polar
-//!   (azimuthal) view where they are not distorted.
+//!   (azimuthal) view where they are not distorted. Holes in the middle of the
+//!   picture are completed first, each in a window of its own, as close to full
+//!   resolution as their size allows.
 //!
 //! Real pixels are never modified, apart from a thin feathered ring around holes.
 
 use crate::job::JobCtx;
 use anyhow::Result;
 use image::RgbaImage;
+use rayon::prelude::*;
 use std::f32::consts::PI;
 
 /// Fills a 512×512 tile. `rgb`: CHW floats 0..1; `mask`: 1 = to fill. Returns CHW 0..1.
@@ -66,11 +69,11 @@ impl Rgbf {
 
     fn resize(&self, w: usize, h: usize, wrap: bool) -> Rgbf {
         let (sx, sy) = (self.w as f32 / w as f32, self.h as f32 / h as f32);
-        let mut px = Vec::with_capacity(w * h);
+        let mut px = vec![[0f32; 3]; w * h];
         // box-filter when shrinking a lot, bilinear otherwise
         let taps = (sx.max(sy).ceil() as i32).clamp(1, 8);
-        for y in 0..h {
-            for x in 0..w {
+        px.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
+            for (x, out) in row.iter_mut().enumerate() {
                 let mut acc = [0f32; 3];
                 for ty in 0..taps {
                     for tx in 0..taps {
@@ -83,9 +86,9 @@ impl Rgbf {
                     }
                 }
                 let n = (taps * taps) as f32;
-                px.push([acc[0] / n, acc[1] / n, acc[2] / n]);
+                *out = [acc[0] / n, acc[1] / n, acc[2] / n];
             }
-        }
+        });
         Rgbf { w, h, px }
     }
 }
@@ -148,7 +151,7 @@ fn push_pull(img: &mut Rgbf, holes: &[bool], wrap: bool) {
         let (nw, nh) = ((l.w + 1) / 2, (l.h + 1) / 2);
         let mut c = vec![[0f32; 3]; nw * nh];
         let mut wt = vec![0f32; nw * nh];
-        for y in 0..nh {
+        c.par_chunks_mut(nw).zip(wt.par_chunks_mut(nw)).enumerate().for_each(|(y, (c, wt))| {
             for x in 0..nw {
                 let (mut sc, mut sw) = ([0f32; 3], 0f32);
                 for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
@@ -164,32 +167,30 @@ fn push_pull(img: &mut Rgbf, holes: &[bool], wrap: bool) {
                     }
                     sw += w;
                 }
-                let i = y * nw + x;
                 if sw > 0.0 {
-                    c[i] = [sc[0] / sw, sc[1] / sw, sc[2] / sw];
+                    c[x] = [sc[0] / sw, sc[1] / sw, sc[2] / sw];
                 }
-                wt[i] = sw.min(1.0);
+                wt[x] = sw.min(1.0);
             }
-        }
+        });
         levels.push(Level { w: nw, h: nh, c, wt });
     }
     for li in (0..levels.len() - 1).rev() {
         let (upper, lower) = levels.split_at_mut(li + 1);
         let fine = &mut upper[li];
         let coarse = Rgbf { w: lower[0].w, h: lower[0].h, px: lower[0].c.clone() };
-        for y in 0..fine.h {
-            for x in 0..fine.w {
-                let i = y * fine.w + x;
-                let w = fine.wt[i];
+        fine.c.par_chunks_mut(fine.w).zip(fine.wt.par_chunks_mut(fine.w)).enumerate().for_each(|(y, (c, wt))| {
+            for (x, (c, wt)) in c.iter_mut().zip(wt).enumerate() {
+                let w = *wt;
                 if w < 1.0 {
                     let u = coarse.sample((x as f32 + 0.5) / 2.0 - 0.5, (y as f32 + 0.5) / 2.0 - 0.5, wrap);
                     for k in 0..3 {
-                        fine.c[i][k] = fine.c[i][k] * w + u[k] * (1.0 - w);
+                        c[k] = c[k] * w + u[k] * (1.0 - w);
                     }
-                    fine.wt[i] = 1.0;
+                    *wt = 1.0;
                 }
             }
-        }
+        });
     }
     img.px = std::mem::take(&mut levels[0].c);
 }
@@ -240,21 +241,25 @@ pub fn fill(img: &mut RgbaImage, inpainter: Option<&mut dyn Inpainter>, opts: Fi
     if n_holes == w * h {
         anyhow::bail!("Rien à compléter : l'image est vide.");
     }
-    ctx.report("fill", "Complétion des bords…", 0.0);
+    ctx.report("fill", LABEL, 0.0);
     // the blend seam often leaves a dark/soft rim: re-create a few pixels around holes
     let ring = (w.max(h) / 2000).clamp(2, 12);
     let lvl = dilate_levels(&holes, w, h, ring, opts.wrap);
-    let region: Vec<bool> = lvl.iter().map(|&l| l != u8::MAX).collect();
-    let orig = Rgbf::from_rgba(img);
+    let mut region: Vec<bool> = lvl.iter().map(|&l| l != u8::MAX).collect();
+    let mut orig = Rgbf::from_rgba(img);
 
     let mut filled = orig.clone();
     let mut grain_scale = 0.0;
+    // pixels completed at (nearly) full resolution: no grain to add
+    let mut sharp: Vec<bool> = Vec::new();
     match inpainter {
         None => push_pull(&mut filled, &region, opts.wrap),
         Some(inp) => {
             let short = w.min(h) as f32;
             let target = opts.work_size.min(inp.max_work_size()).max(TILE as u32) as f32;
             let s = (target / short).min(1.0).max(TILE as f32 / short);
+            sharp = fill_small_holes(&mut orig, &mut filled, &mut region, s, inp, opts.wrap, &ctx.sub(0.0, 0.4))?;
+            if region.iter().any(|&b| b) {
             let (ww, wh) = (((w as f32 * s).round() as usize).max(1), ((h as f32 * s).round() as usize).max(TILE));
             let mut work = if (ww, wh) == (w, h) { orig.clone() } else { orig.resize(ww, wh, opts.wrap) };
             let mut wmask = if (ww, wh) == (w, h) { region.clone() } else { resize_mask(&region, w, h, ww, wh) };
@@ -264,8 +269,14 @@ pub fn fill(img: &mut RgbaImage, inpainter: Option<&mut dyn Inpainter>, opts: Fi
                 fill_poles(&mut work, &mut wmask, inp, &ctx.sub(0.0, 0.3))?;
             }
             fill_tiles(&mut work, &mut wmask, inp, opts.wrap, &ctx.sub(if opts.full_sphere { 0.3 } else { 0.0 }, 0.9))?;
-            filled = if (ww, wh) == (w, h) { work } else { work.resize(w, h, opts.wrap) };
+            let work = if (ww, wh) == (w, h) { work } else { work.resize(w, h, opts.wrap) };
+            filled.px.par_iter_mut().zip(&work.px).zip(&region).for_each(|((f, &v), &r)| {
+                if r {
+                    *f = v;
+                }
+            });
             grain_scale = (1.0 - s).clamp(0.0, 1.0);
+            }
         }
     }
 
@@ -278,7 +289,7 @@ pub fn fill(img: &mut RgbaImage, inpainter: Option<&mut dyn Inpainter>, opts: Fi
             continue;
         }
         let t = if l == 0 { 1.0 } else { 1.0 - l as f32 / (ring as f32 + 1.0) };
-        let g = if l == 0 && sigma > 0.0 { rng.gauss() * sigma } else { 0.0 };
+        let g = if l == 0 && sigma > 0.0 && !sharp.get(i).copied().unwrap_or(false) { rng.gauss() * sigma } else { 0.0 };
         for k in 0..3 {
             let v = filled.px[i][k] + g;
             let o = orig.px[i][k];
@@ -287,8 +298,122 @@ pub fn fill(img: &mut RgbaImage, inpainter: Option<&mut dyn Inpainter>, opts: Fi
         }
         p[3] = 255;
     }
-    ctx.report("fill", "Complétion des bords…", 1.0);
+    ctx.report("fill", LABEL, 1.0);
     Ok(n_holes)
+}
+
+const LABEL: &str = "Remplissage des zones vides…";
+
+/// Most windows spent on isolated holes (each is one run of the model).
+const MAX_WINDOWS: usize = 40;
+
+/// Completes the holes small enough to be seen, with what surrounds them, in
+/// one window sharper than the working image of scale `global`. They are
+/// removed from `region`, and written in `img` (context for the next ones) and
+/// `filled`. Returns the pixels completed.
+fn fill_small_holes(img: &mut Rgbf, filled: &mut Rgbf, region: &mut [bool], global: f32, inp: &mut dyn Inpainter, wrap: bool, ctx: &JobCtx) -> Result<Vec<bool>> {
+    let (w, h) = (img.w, img.h);
+    let mut done = vec![false; w * h];
+    // connected holes, with their bounds (x may run past the right border when wrapping)
+    struct Hole {
+        px: Vec<usize>,
+        x: (i64, i64),
+        y: (i64, i64),
+    }
+    let mut seen = vec![false; w * h];
+    let mut holes: Vec<Hole> = Vec::new();
+    for start in 0..w * h {
+        if !region[start] || seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        let at = ((start % w) as i64, (start / w) as i64);
+        let mut hole = Hole { px: vec![start], x: (at.0, at.0), y: (at.1, at.1) };
+        let mut todo = vec![at];
+        while let Some((x, y)) = todo.pop() {
+            hole.x = (hole.x.0.min(x), hole.x.1.max(x));
+            hole.y = (hole.y.0.min(y), hole.y.1.max(y));
+            for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
+                let (nx, ny) = (x + dx, y + dy);
+                if ny < 0 || ny >= h as i64 || (!wrap && (nx < 0 || nx >= w as i64)) {
+                    continue;
+                }
+                let i = ny as usize * w + nx.rem_euclid(w as i64) as usize;
+                if region[i] && !seen[i] {
+                    seen[i] = true;
+                    hole.px.push(i);
+                    todo.push((nx, ny));
+                }
+            }
+        }
+        holes.push(hole);
+    }
+    // a window must show at least as much picture as hole, on every side
+    let side = |o: &Hole| (((o.x.1 - o.x.0).max(o.y.1 - o.y.0) + 1) as f32 * 2.5).max(TILE as f32).ceil() as usize;
+    holes.retain(|o| {
+        let s = side(o);
+        s <= w.min(h) && TILE as f32 / s as f32 > global * 1.3
+    });
+    holes.sort_by_key(|o| std::cmp::Reverse(o.px.len()));
+    let total = holes.len().min(MAX_WINDOWS);
+    let mut left = holes;
+    for k in 0..MAX_WINDOWS {
+        if left.is_empty() {
+            break;
+        }
+        ctx.check()?;
+        ctx.count("fill", "Remplissage des trous (IA)…", k.min(total), total.max(k + 1), "trous");
+        let first = left.remove(0);
+        let s = side(&first);
+        let centre = |r: (i64, i64)| (r.0 + r.1) / 2 - s as i64 / 2;
+        let x0 = if wrap { centre(first.x) } else { centre(first.x).clamp(0, (w - s) as i64) };
+        let y0 = centre(first.y).clamp(0, (h - s) as i64);
+        // the others that fit well inside the same window
+        let m = s as i64 / 8;
+        let inside = |o: &Hole| o.x.0 >= x0 + m && o.x.1 < x0 + s as i64 - m && o.y.0 >= y0 + m && o.y.1 < y0 + s as i64 - m;
+        let (with, rest): (Vec<Hole>, Vec<Hole>) = left.into_iter().partition(inside);
+        left = rest;
+        let r = s as f32 / TILE as f32;
+        let taps = (r.ceil() as usize).clamp(1, 8);
+        let mut rgb = vec![0f32; 3 * TILE * TILE];
+        let mut mask = vec![0f32; TILE * TILE];
+        for v in 0..TILE {
+            for u in 0..TILE {
+                let mut acc = [0f32; 4];
+                for q in 0..taps * taps {
+                    let fx = (u as f32 + ((q % taps) as f32 + 0.5) / taps as f32) * r;
+                    let fy = (v as f32 + ((q / taps) as f32 + 0.5) / taps as f32) * r;
+                    let i = (y0 as usize + (fy as usize).min(s - 1)) * w + (x0 + fx as i64).rem_euclid(w as i64) as usize;
+                    if region[i] {
+                        acc[3] += 1.0;
+                    }
+                    for c in 0..3 {
+                        acc[c] += img.px[i][c];
+                    }
+                }
+                let o = v * TILE + u;
+                if acc[3] > 0.0 {
+                    mask[o] = 1.0;
+                } else {
+                    for c in 0..3 {
+                        rgb[c * TILE * TILE + o] = acc[c] / (taps * taps) as f32;
+                    }
+                }
+            }
+        }
+        let out = inp.inpaint(&rgb, &mask)?;
+        let tile = Rgbf { w: TILE, h: TILE, px: (0..TILE * TILE).map(|o| [out[o], out[TILE * TILE + o], out[2 * TILE * TILE + o]]).collect() };
+        for i in std::iter::once(&first).chain(&with).flat_map(|o| &o.px) {
+            let (x, y) = ((i % w) as i64, (i / w) as i64);
+            let (fx, fy) = ((x - x0).rem_euclid(w as i64) as f32 + 0.5, (y - y0) as f32 + 0.5);
+            let v = tile.sample(fx / r - 0.5, fy / r - 0.5, false);
+            filled.px[*i] = v;
+            img.px[*i] = v;
+            region[*i] = false;
+            done[*i] = true;
+        }
+    }
+    Ok(done)
 }
 
 /// Runs the inpainter on every 512×512 window that contains holes.
@@ -316,19 +441,26 @@ fn fill_tiles(img: &mut Rgbf, mask: &mut [bool], inp: &mut dyn Inpainter, wrap: 
     let (xs, ys) = (starts(pw), starts(ph));
     let margin = 64usize;
     let windows: Vec<(usize, usize)> = ys.iter().flat_map(|&y| xs.iter().map(move |&x| (x, y))).collect();
-    let total = windows.len().max(1);
     let (tw, th) = (TILE.min(pw), TILE.min(ph));
-    for (wi, &(wx, wy)) in windows.iter().enumerate() {
-        ctx.check()?;
-        // core area this window is responsible for
+    // core area each window is responsible for
+    let core = |wx: usize, wy: usize| {
         let cx0 = if wx == 0 { 0 } else { wx + margin };
         let cy0 = if wy == 0 { 0 } else { wy + margin };
         let cx1 = if wx + tw >= pw { pw } else { wx + tw - margin };
         let cy1 = if wy + th >= ph { ph } else { wy + th - margin };
-        let has_holes = (cy0..cy1).any(|y| (cx0..cx1).any(|x| pm[y * pw + x]));
-        if !has_holes {
+        (cx0, cy0, cx1, cy1)
+    };
+    let has_holes = |pm: &[bool], (cx0, cy0, cx1, cy1): (usize, usize, usize, usize)| (cy0..cy1).any(|y| (cx0..cx1).any(|x| pm[y * pw + x]));
+    let total = windows.iter().filter(|&&(x, y)| has_holes(&pm, core(x, y))).count();
+    let mut runs = 0;
+    for &(wx, wy) in &windows {
+        ctx.check()?;
+        let (cx0, cy0, cx1, cy1) = core(wx, wy);
+        if !has_holes(&pm, (cx0, cy0, cx1, cy1)) {
             continue;
         }
+        ctx.count("fill", "Remplissage des bords (IA)…", runs, total, "zones");
+        runs += 1;
         let mut rgb = vec![0f32; 3 * TILE * TILE];
         let mut m = vec![0f32; TILE * TILE];
         for y in 0..TILE {
@@ -358,8 +490,8 @@ fn fill_tiles(img: &mut Rgbf, mask: &mut [bool], inp: &mut dyn Inpainter, wrap: 
                 }
             }
         }
-        ctx.report("fill", "Complétion des bords (IA)…", (wi + 1) as f32 / total as f32);
     }
+    ctx.report("fill", "Remplissage des bords (IA)…", 1.0);
     // un-pad; for wrapped columns keep the copy that was filled with most context
     for y in 0..img.h {
         for x in 0..img.w {
@@ -447,7 +579,7 @@ fn fill_poles(img: &mut Rgbf, mask: &mut [bool], inp: &mut dyn Inpainter, ctx: &
                 mask[i] = false;
             }
         }
-        ctx.report("fill", "Complétion du zénith et du nadir…", (pi + 1) as f32 / 2.0);
+        ctx.count("fill", "Remplissage du zénith et du nadir…", pi + 1, 2, "pôles");
     }
     Ok(())
 }
@@ -482,6 +614,35 @@ mod tests {
         assert!(img.pixels().all(|p| p[3] == 255));
         let top = img.get_pixel(600, 5);
         assert!((top[0] as i32 - 128).abs() < 8, "{top:?}");
+    }
+
+    /// Remembers the resolution it was asked to work at.
+    struct Ruler(Vec<usize>);
+    impl Inpainter for Ruler {
+        fn inpaint(&mut self, rgb: &[f32], mask: &[f32]) -> Result<Vec<f32>> {
+            self.0.push(mask.iter().filter(|&&m| m > 0.5).count());
+            Ok(rgb.iter().enumerate().map(|(i, &v)| if mask[i % (TILE * TILE)] > 0.5 { 0.5 } else { v }).collect())
+        }
+    }
+
+    #[test]
+    fn holes_inside_are_filled_at_full_resolution() {
+        // two holes close together, one across the 360° border, a large empty top
+        let hole = |x: u32, y: u32| (1000..1060).contains(&x) && (1500..1540).contains(&y) || (1100..1120).contains(&x) && (1500..1520).contains(&y) || (x < 20 || x >= 3980) && (900..930).contains(&y);
+        for top in [0, 300] {
+            let mut img = RgbaImage::from_fn(4000, 2000, |x, y| if hole(x, y) || y < top { Rgba([0, 0, 0, 0]) } else { Rgba([10, 20, 30, 255]) });
+            let mut inp = Ruler(vec![]);
+            let n = fill(&mut img, Some(&mut inp), FillOptions { wrap: true, full_sphere: false, work_size: 512 }, &JobCtx::silent()).unwrap();
+            assert_eq!(n, 2400 + 400 + 1200 + 4000 * top as usize);
+            assert!(img.pixels().all(|p| p[3] == 255));
+            // one window for each group of holes, pixel for pixel (ring included)
+            assert!((2800..4000).contains(&inp.0[0]) && (1200..2000).contains(&inp.0[1]), "{:?}", &inp.0[..2]);
+            assert_eq!(inp.0.len() == 2, top == 0);
+            for (x, y) in [(1030, 1520), (1110, 1510), (5, 915), (3990, 915)] {
+                assert!((img.get_pixel(x, y)[0] as i32 - 128).abs() <= 1, "{x},{y}");
+            }
+            assert_eq!(img.get_pixel(1080, 1470)[0], 10);
+        }
     }
 
     #[test]

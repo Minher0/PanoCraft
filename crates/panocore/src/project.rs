@@ -18,6 +18,7 @@ use crate::imageops;
 use crate::job::JobCtx;
 use crate::pto::{CropLrtb, Pto};
 use crate::render::{self, Blender, RenderJob};
+use crate::sphere::Sphere;
 use crate::motion::Lens;
 use crate::video::{self, SelectOptions, TimeRange, VideoInfo};
 use anyhow::{anyhow, bail, Context, Result};
@@ -103,6 +104,9 @@ pub struct Preview {
     pub height: u32,
     /// Largest rectangle without empty pixels.
     pub autocrop: NRect,
+    /// Same, once the holes inside the picture are filled. Equal to `autocrop`
+    /// when there are none.
+    pub autocrop_filled: NRect,
     /// Bounding box of the image content.
     pub bounds: NRect,
     /// Share of the canvas covered by images.
@@ -255,6 +259,8 @@ pub struct Project {
     plain: Vec<usize>,
     /// Video: extracted frames taken during a quick swing (motion blur).
     blurred: Option<Vec<bool>>,
+    /// The panorama already blended, for quick changes of view.
+    sphere: Option<Sphere>,
     revision: AtomicUsize,
 }
 
@@ -289,7 +295,7 @@ impl Project {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         let dir = work_root().join(format!("p{stamp}-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).with_context(|| format!("création de {}", dir.display()))?;
-        Ok(Project { dir, source, images: vec![], proxies: vec![], aligned: None, view: View::default(), current: None, info: None, align_info: None, initial: None, video_lens: None, frame_times: None, stretches: None, plain: vec![], blurred: None, revision: AtomicUsize::new(0) })
+        Ok(Project { dir, source, images: vec![], proxies: vec![], aligned: None, view: View::default(), current: None, info: None, align_info: None, initial: None, video_lens: None, frame_times: None, stretches: None, plain: vec![], blurred: None, sphere: None, revision: AtomicUsize::new(0) })
     }
 
     fn rev(&self) -> usize {
@@ -310,7 +316,7 @@ impl Project {
                     .enumerate()
                     .map(|(i, f)| {
                         ctx.check()?;
-                        ctx.report("prepare", "Préparation des photos…", i as f32 / n as f32 * 0.5);
+                        ctx.sub(0.0, 0.5).count("prepare", "Préparation des photos…", i, n, "photos");
                         let ext = f.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "jpg".into());
                         let dst = src_dir.join(format!("img_{i:04}.{ext}"));
                         if std::fs::hard_link(f, &dst).is_err() {
@@ -322,11 +328,11 @@ impl Project {
             }
             Source::Video { file, info } => {
                 let fisheye = settings.lens == LensType::Fisheye;
-                let motion = video::analyze(engine, file, info, settings.range, fisheye, video_hfov(settings, info), &ctx.sub(0.0, 0.6))?;
+                let motion = video::analyze(engine, file, info, settings.range, fisheye, video_hfov(settings, info), &ctx.sub(0.0, 0.7))?;
                 let sel = video::select(&motion, SelectOptions { step: settings.video_step, max_frames: settings.max_frames })?;
                 let index: Vec<usize> = sel.iter().map(|&i| motion.frames[i].index).collect();
                 let times: Vec<f64> = sel.iter().map(|&i| motion.frames[i].time).collect();
-                let frames = video::extract(engine, file, settings.range, &index, Some(&times), info.fps, &src_dir, &ctx.sub(0.6, 0.9))?;
+                let frames = video::extract(engine, file, settings.range, &index, Some(&times), info.fps, &src_dir, &ctx.sub(0.7, 0.95))?;
                 // frames come out in index order, like `sel`
                 self.initial = (frames.len() == sel.len()).then(|| sel.iter().map(|&i| motion.hugin(i)).collect());
                 let blur = video::motion_blurred(&motion.frames);
@@ -353,7 +359,7 @@ impl Project {
         std::fs::create_dir_all(&proxy_dir)?;
         let done = AtomicUsize::new(0);
         let n = self.images.len();
-        let base = if matches!(self.source, Source::Video { .. }) { 0.9 } else { 0.5 };
+        let (stage, base) = if matches!(self.source, Source::Video { .. }) { ("extract", 0.95) } else { ("prepare", 0.5) };
         self.proxies = self
             .images
             .par_iter()
@@ -362,7 +368,7 @@ impl Project {
                 let dst = proxy_dir.join(format!("prx_{i:04}.jpg"));
                 let s = imageops::make_proxy(img, &dst, PROXY_EDGE)?;
                 let k = done.fetch_add(1, Ordering::Relaxed) + 1;
-                ctx.report("prepare", "Préparation des aperçus…", base + (1.0 - base) * k as f32 / n as f32);
+                ctx.sub(base, 1.0).count(stage, "Préparation des aperçus…", k, n, "images");
                 Ok(if s < 1.0 { (dst.to_string_lossy().into_owned(), s) } else { (img.to_string_lossy().into_owned(), 1.0) })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -401,6 +407,7 @@ impl Project {
             // plain sky a few degrees off shows nowhere: not worth a warning
             info.approx_images.retain(|i| !self.plain.contains(i));
         }
+        self.sphere = None;
         self.aligned = Some(pto.clone());
         self.current = Some(pto);
         self.view = View::default();
@@ -486,7 +493,30 @@ impl Project {
         self.info.as_ref().map(|i| i.used_images.clone()).unwrap_or_default()
     }
 
-    /// Renders a quick preview (proxies, verdandi) about `max_width` wide.
+    /// Blends the panorama once for all, so that the previews of its other views
+    /// come quickly. Without it they are rendered from the images.
+    pub fn prepare_views(&mut self, engine: &Engine, max_width: u32, ctx: &JobCtx) -> Result<()> {
+        let info = self.align_info.clone().ok_or_else(|| anyhow!("panorama non assemblé"))?;
+        let aligned = Pto::load(self.aligned.as_ref().ok_or_else(|| anyhow!("panorama non assemblé"))?)?;
+        let pto = aligned.with_proxies(&self.proxies);
+        self.sphere = Some(Sphere::build(engine, &self.dir.join("sphere"), &pto, &info.used_images, info.hfov, info.vfov, max_width, ctx)?);
+        Ok(())
+    }
+
+    fn preview_image(&self, engine: &Engine, pto: &Pto, is360: bool, ctx: &JobCtx) -> Result<RgbaImage> {
+        if let (Some(s), Some(aligned)) = (&self.sphere, &self.aligned) {
+            ctx.report("preview", "Calcul de l'aperçu…", 0.0);
+            match Pto::load(aligned).and_then(|a| s.show(engine, &self.dir.join("sphere"), &a, pto, ctx)) {
+                Ok(img) => return Ok(img),
+                Err(e) if crate::job::is_cancelled(&e) => return Err(e),
+                Err(_) => {} // from the images, then
+            }
+        }
+        let job = RenderJob { pto, images: &self.used_images(), blender: Blender::Fast, wrap: is360, dir: &self.dir.join("preview") };
+        Ok(render::render(engine, &job, ctx)?.to_rgba8())
+    }
+
+    /// Renders a quick preview about `max_width` wide.
     pub fn preview(&self, engine: &Engine, max_width: u32, ctx: &JobCtx) -> Result<Preview> {
         let info = self.info.clone().ok_or_else(|| anyhow!("panorama non assemblé"))?;
         let mut pto = self.current_pto()?.with_proxies(&self.proxies);
@@ -496,13 +526,17 @@ impl Project {
         pto.set_canvas(pw, ph);
         pto.set_crop(None);
         let dir = self.dir.join("preview");
-        let canvas = render::render(engine, &RenderJob { pto: &pto, images: &self.used_images(), blender: Blender::Fast, wrap: info.is360, dir: &dir }, ctx)?;
-        let img = canvas.to_rgba8();
+        std::fs::create_dir_all(&dir)?;
+        let img = self.preview_image(engine, &pto, info.is360, ctx)?;
         let mask = imageops::valid_mask(&img, 255);
         let coverage = mask.iter().filter(|&&b| b).count() as f32 / mask.len().max(1) as f32;
         let full = crop::PxRect { x: 0, y: 0, w: pw, h: ph };
         // inset a little (the mask comes from a low resolution render), except along canvas borders
-        let auto = crop::largest_valid_rect(&mask, pw, ph).map(|r| crop::inset(r, 1, pw, ph)).unwrap_or(full);
+        let margin = if self.sphere.is_some() { 2 } else { 1 };
+        let largest = |mask: &[bool]| crop::largest_valid_rect(mask, pw, ph).map(|r| crop::inset(r, margin, pw, ph)).unwrap_or(full);
+        let auto = largest(&mask);
+        let mut closed = mask.clone();
+        let auto_filled = if crop::close_holes(&mut closed, pw, ph, info.is360) > 0 { largest(&closed) } else { auto };
         let bounds = crop::content_bounds(&mask, pw, ph).unwrap_or(crop::PxRect { x: 0, y: 0, w: pw, h: ph });
         let path = dir.join(format!("preview_{}.png", self.rev()));
         img.save(&path)?;
@@ -512,6 +546,7 @@ impl Project {
             width: pw,
             height: ph,
             autocrop: NRect::from_px(auto, pw, ph),
+            autocrop_filled: NRect::from_px(auto_filled, pw, ph),
             bounds: NRect::from_px(bounds, pw, ph),
             coverage,
             mask: base64(&small),
@@ -553,16 +588,22 @@ impl Project {
         let full_width = opts.crop.is_full_width();
         let wrap = info.is360 && full_width;
         let has_fill = opts.fill != FillMode::None;
+        // shares of the time (the model takes a while without a graphics card)
+        let (w_render, w_fill) = match opts.fill {
+            FillMode::None => (0.93, 0.93),
+            FillMode::Fast => (0.88, 0.93),
+            FillMode::Ai => (0.65, 0.95),
+        };
         let canvas = render::render(
             engine,
             &RenderJob { pto: &pto, images: &self.used_images(), blender: Blender::Quality, wrap, dir: &self.dir.join("export") },
-            &ctx.sub(0.0, if has_fill { 0.7 } else { 0.9 }),
+            &ctx.sub(0.0, w_render),
         )?;
         let mut img = canvas.img;
         let mut filled = 0;
         if has_fill {
             let fopts = FillOptions { wrap, full_sphere: info.full_sphere && full_width && r.h == ch, work_size: 1024 };
-            let fctx = ctx.sub(0.7, 0.9);
+            let fctx = ctx.sub(w_render, w_fill);
             let inp = if opts.fill == FillMode::Ai { inpainter } else { None };
             img = match img {
                 DynamicImage::ImageRgba16(mut img16) => {
@@ -587,15 +628,14 @@ impl Project {
                 }
             };
         }
-        ctx.report("export", "Enregistrement…", 0.92);
         let gpano = (info.projection == proj::EQUIRECTANGULAR && info.is360 && full_width).then(|| {
             // the canvas is centred on the horizon: place it on the full 2:1 sphere
             let full_h = cw / 2;
             let top = ((full_h as i64 - ch as i64) / 2).max(0) as u32 + r.y;
             GPano { full_width: cw, full_height: full_h, left: r.x, top, width: r.w, height: r.h }
         });
-        export::save(&img, &opts.path, opts.format, opts.jpeg_quality, gpano)?;
-        ctx.report("export", "Panorama enregistré", 1.0);
+        export::save(&img, &opts.path, opts.format, opts.jpeg_quality, gpano, &ctx.sub(w_fill, 1.0))?;
+        ctx.report("save", "Panorama enregistré", 1.0);
         Ok(ExportResult { path: opts.path.clone(), width: img.width(), height: img.height(), filled_pixels: filled })
     }
 

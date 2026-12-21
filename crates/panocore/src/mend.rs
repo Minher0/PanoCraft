@@ -83,11 +83,11 @@ impl Layer {
 
 /// Fills the holes of `canvas` that some of the `layers` cover. Returns the
 /// number of holes.
-pub fn mend(canvas: &mut Canvas, layers: &[PathBuf]) -> Result<usize> {
-    mend_with(canvas, layers.len(), &|i| Layer::load(&layers[i]))
+pub fn mend(canvas: &mut Canvas, layers: &[PathBuf], progress: &dyn Fn(usize)) -> Result<usize> {
+    mend_with(canvas, layers.len(), &|i| Layer::load(&layers[i]), progress)
 }
 
-fn mend_with(canvas: &mut Canvas, count: usize, load: &(dyn Fn(usize) -> Result<Layer> + Sync)) -> Result<usize> {
+fn mend_with(canvas: &mut Canvas, count: usize, load: &(dyn Fn(usize) -> Result<Layer> + Sync), progress: &dyn Fn(usize)) -> Result<usize> {
     let (w, h) = (canvas.width() as i64, canvas.img.height() as i64);
     let (ox, oy) = (canvas.x, canvas.y);
     let img = &canvas.img;
@@ -108,6 +108,7 @@ fn mend_with(canvas: &mut Canvas, count: usize, load: &(dyn Fn(usize) -> Result<
                 }
             }
         });
+        progress(spans.len() + loaded.len());
         spans.extend(loaded.iter().map(|l| (l.x - ox, l.y - oy, l.img.width() as i64, l.img.height() as i64)));
     }
     // 0: fine, 1: too dark, 2: black though every image there shows something,
@@ -271,7 +272,7 @@ mod tests {
     }
 
     fn run(c: &mut Canvas, make: &(dyn Fn(usize) -> Layer + Sync)) -> usize {
-        mend_with(c, 2, &|i| Ok(make(i))).unwrap()
+        mend_with(c, 2, &|i| Ok(make(i)), &|_| {}).unwrap()
     }
 
     #[test]

@@ -153,14 +153,23 @@ impl Grid {
 
 /// Blends the layers written by nona (cropped TIFFs, in canvas coordinates)
 /// on a canvas of `w`×`h` pixels. `wrap`: its left and right borders meet.
-pub fn blend_files(layers: &[PathBuf], w: u32, h: u32, wrap: bool) -> Result<RgbaImage> {
+pub fn blend_files(layers: &[PathBuf], w: u32, h: u32, wrap: bool, progress: &dyn Fn(usize)) -> Result<RgbaImage> {
+    blend_region(layers, (0, 0, w, h), wrap, progress)
+}
+
+/// Same, for a part of the canvas: `(x, y, w, h)`. All the layers must be in it.
+pub fn blend_region(layers: &[PathBuf], (x, y, w, h): (i64, i64, u32, u32), wrap: bool, progress: &dyn Fn(usize)) -> Result<RgbaImage> {
     if w == 0 || h == 0 {
         bail!("canevas vide");
     }
     let mut mix = Mix::new(w as usize, h as usize, wrap);
     for batch in layers.chunks(rayon::current_num_threads().max(1)) {
-        let ready: Result<Vec<Prepared>> = batch.par_iter().map(|p| Ok(prepare(load(p)?, w, h, wrap))).collect();
+        let ready: Result<Vec<Prepared>> = batch.par_iter().map(|p| {
+                let l = load(p)?;
+                Ok(prepare(Layer { x: l.x - x, y: l.y - y, ..l }, w, h, wrap))
+            }).collect();
         ready?.into_iter().for_each(|p| mix.add(p));
+        progress(mix.rough.len());
     }
     Ok(mix.finish())
 }

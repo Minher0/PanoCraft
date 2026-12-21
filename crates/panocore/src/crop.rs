@@ -73,6 +73,39 @@ pub fn largest_valid_rect(mask: &[bool], w: u32, h: u32) -> Option<PxRect> {
     best.map(|b| b.1)
 }
 
+/// Fills the holes of a mask: empty pixels that no border of the canvas
+/// touches count as valid. `wrap`: left and right borders meet (they are no
+/// borders then). Returns the number of pixels added.
+pub fn close_holes(mask: &mut [bool], w: u32, h: u32, wrap: bool) -> usize {
+    let (w, h) = (w as usize, h as usize);
+    // empty pixels linked to a border
+    let mut outside = vec![false; w * h];
+    let mut todo: Vec<usize> = (0..w).flat_map(|x| [x, (h - 1) * w + x]).collect();
+    if !wrap {
+        todo.extend((0..h).flat_map(|y| [y * w, y * w + w - 1]));
+    }
+    todo.retain(|&i| !mask[i] && !std::mem::replace(&mut outside[i], true));
+    while let Some(i) = todo.pop() {
+        let (x, y) = (i % w, i / w);
+        let left = if x > 0 { Some(i - 1) } else { wrap.then_some(i + w - 1) };
+        let right = if x + 1 < w { Some(i + 1) } else { wrap.then_some(i + 1 - w) };
+        for n in [left, right, (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)].into_iter().flatten() {
+            if !mask[n] && !outside[n] {
+                outside[n] = true;
+                todo.push(n);
+            }
+        }
+    }
+    let mut added = 0;
+    for (m, o) in mask.iter_mut().zip(outside) {
+        if !*m && !o {
+            *m = true;
+            added += 1;
+        }
+    }
+    added
+}
+
 /// Bounding box of all valid pixels.
 pub fn content_bounds(mask: &[bool], w: u32, h: u32) -> Option<PxRect> {
     let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
@@ -115,6 +148,20 @@ mod tests {
         assert_eq!((r.x, r.y, r.w, r.h), (2, 0, 5, 5), "{r:?}");
         let b = content_bounds(&mask, 8, 6).unwrap();
         assert_eq!(b, PxRect { x: 0, y: 0, w: 8, h: 6 });
+    }
+
+    #[test]
+    fn holes_are_not_borders() {
+        let rows = ["..######", "########", "###..###", ".######.", "########"];
+        let mask: Vec<bool> = rows.iter().flat_map(|r| r.chars().map(|c| c == '#')).collect();
+        // seen as a strip, both notches of the fourth row touch a border…
+        let mut m = mask.clone();
+        assert_eq!(close_holes(&mut m, 8, 5, false), 2);
+        assert_eq!((m[0], m[2 * 8 + 3], m[3 * 8], m[3 * 8 + 7]), (false, true, false, false));
+        // …over a full turn they are one hole
+        let mut m = mask.clone();
+        assert_eq!(close_holes(&mut m, 8, 5, true), 4);
+        assert_eq!((m[0], m[3 * 8]), (false, true));
     }
 
     #[test]

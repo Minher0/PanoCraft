@@ -7,8 +7,9 @@ use crate::imageops::{self, Canvas};
 use crate::job::JobCtx;
 use crate::mend;
 use crate::pto::{CropLrtb, Pto};
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Blender {
@@ -49,36 +50,20 @@ pub fn render(engine: &Engine, job: &RenderJob, ctx: &JobCtx) -> Result<Canvas> 
     pto.set_output_format("TIFF_m c:LZW r:CROP");
     let (cw, ch) = pto.canvas();
     let crop = pto.crop().unwrap_or(CropLrtb { left: 0, right: cw as i64, top: 0, bottom: ch as i64 });
-    let pto_path = job.dir.join("render.pto");
-    pto.save(&pto_path)?;
 
     // nona: one remapped layer per image
-    ctx.report("render", "Projection des images…", 0.0);
-    let mut a: Vec<String> = vec!["-m".into(), "TIFF_m".into(), "-z".into(), "LZW".into(), "-o".into(), "layer".into()];
-    for i in job.images {
-        a.push("-i".into());
-        a.push(i.to_string());
-    }
-    a.push("render.pto".into());
-    engine.run("nona", &a, job.dir, &ctx.sub(0.0, 0.5), &mut |_| {})?;
-    ctx.report("render", "Projection des images…", 0.5);
-    let mut layers: Vec<PathBuf> = std::fs::read_dir(job.dir)?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            let n = p.file_name().unwrap().to_string_lossy();
-            n.starts_with("layer") && n.ends_with(".tif")
-        })
-        .collect();
-    layers.sort();
+    let w_project = if job.blender == Blender::Fast { 0.7 } else { 0.22 };
+    project_images(engine, job.dir, &pto, job.images, &ctx.sub(0.0, w_project))?;
+    let layers = layers(job.dir)?;
     if layers.is_empty() {
         bail!("Aucune image n'est visible dans le cadre choisi.");
     }
 
     let out = job.dir.join("blend.tif");
     if job.blender == Blender::Fast {
-        ctx.report("blend", "Fusion des images…", 0.5);
-        if let Ok(all) = blend::blend_files(&layers, cw, ch, job.wrap) {
+        let bctx = ctx.sub(w_project, 1.0);
+        bctx.report("blend", "Fusion des images…", 0.0);
+        if let Ok(all) = blend::blend_files(&layers, cw, ch, job.wrap, &|k| bctx.count("blend", "Fusion des images…", k, layers.len(), "images")) {
             ctx.check()?;
             let (x, y) = (crop.left.clamp(0, cw as i64), crop.top.clamp(0, ch as i64));
             let (w, h) = ((crop.right.min(cw as i64) - x).max(1) as u32, (crop.bottom.min(ch as i64) - y).max(1) as u32);
@@ -86,12 +71,12 @@ pub fn render(engine: &Engine, job: &RenderJob, ctx: &JobCtx) -> Result<Canvas> 
             for l in &layers {
                 let _ = std::fs::remove_file(l);
             }
-            ctx.report("render", "Rendu terminé", 1.0);
+            ctx.report("blend", "Fusion des images…", 1.0);
             return Ok(Canvas { img: image::DynamicImage::ImageRgba8(img), x, y });
         }
     }
     let layer_names: Vec<String> = layers.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
-    let bctx = ctx.sub(0.5, 0.95);
+    let bctx = ctx.sub(w_project, 0.95);
     if layers.len() == 1 {
         std::fs::copy(&layers[0], &out)?;
     } else {
@@ -106,11 +91,14 @@ pub fn render(engine: &Engine, job: &RenderJob, ctx: &JobCtx) -> Result<Canvas> 
                 a.insert(0, "--primary-seam-generator=nearest-feature-transform".into());
             }
             a.extend(layer_names.iter().cloned());
-            let mut loaded = 0f32;
+            let mut loaded = 0usize;
             match engine.run("enblend", &a, job.dir, &bctx, &mut |l| {
                 if l.contains("loading next image") {
-                    loaded += 1.0;
-                    bctx.report("blend", "Fusion des images…", loaded / layers.len() as f32);
+                    // blending the one just loaded starts now
+                    bctx.count("blend", "Fusion des images…", loaded, layers.len(), "images");
+                    loaded += 1;
+                } else if l.contains("writing final output") {
+                    bctx.report("blend", "Écriture du panorama…", 1.0);
                 }
             }) {
                 Ok(()) => ok = out.is_file(),
@@ -128,17 +116,68 @@ pub fn render(engine: &Engine, job: &RenderJob, ctx: &JobCtx) -> Result<Canvas> 
             engine.run("verdandi", &a, job.dir, &bctx, &mut |_| {})?;
         }
     }
-    ctx.report("render", "Lecture du résultat…", 0.96);
+    ctx.report("blend", "Vérification des raccords…", 0.95);
     let mut canvas = imageops::read_positioned_tiff(&out, crop)?;
     if layers.len() > 1 {
         // a hole left is no reason to lose the panorama
-        let _ = mend::mend(&mut canvas, &layers);
+        let _ = mend::mend(&mut canvas, &layers, &|k| ctx.sub(0.95, 1.0).count("blend", "Vérification des raccords…", k, layers.len(), "images"));
         ctx.check()?;
     }
     for l in &layers {
         let _ = std::fs::remove_file(l);
     }
     let _ = std::fs::remove_file(&out);
-    ctx.report("render", "Rendu terminé", 1.0);
+    ctx.report("blend", "Fusion des images…", 1.0);
     Ok(canvas)
+}
+
+/// The files written by [`project_images`], in order.
+pub(crate) fn layers(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut layers: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy();
+            n.starts_with("layer") && n.ends_with(".tif")
+        })
+        .collect();
+    layers.sort();
+    Ok(layers)
+}
+
+/// Runs nona on `images` of the project `pto`: `layerP_NNNN.tif` in `dir` for
+/// each one seen on the canvas. The images do not depend on each other: they
+/// are shared between a few processes (nona reads and writes its files with
+/// one thread), each with a project of its own (with nona's option to choose
+/// images, one outside of the canvas is an error).
+pub(crate) fn project_images(engine: &Engine, dir: &Path, pto: &Pto, images: &[usize], ctx: &JobCtx) -> Result<()> {
+    const LABEL: &str = "Projection des images…";
+    ctx.count("project", LABEL, 0, images.len(), "images");
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+    let parts = (images.len() / 4).min(cores / 2).clamp(1, 4);
+    let done = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        let runs: Vec<_> = (0..parts)
+            .map(|k| {
+                let (done, ctx) = (&done, &ctx);
+                s.spawn(move || {
+                    // neighbours together: the layers stay in the order of the images
+                    let mine = &images[k * images.len() / parts..(k + 1) * images.len() / parts];
+                    let (name, prefix) = (format!("render{k}.pto"), format!("layer{k}_"));
+                    pto.only(mine).save(&dir.join(&name))?;
+                    let a = ["-v", "-m", "TIFF_m", "-z", "LZW", "-o", &prefix, &name];
+                    engine.run("nona", &a, dir, ctx, &mut |l| {
+                        // the image is remapped, only its file remains to be written
+                        if l.starts_with("saving") {
+                            let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                            ctx.count("project", LABEL, d, images.len(), "images");
+                        }
+                    })
+                })
+            })
+            .collect();
+        runs.into_iter().map(|r| r.join().unwrap_or_else(|_| Err(anyhow!("nona interrompu")))).collect::<Result<Vec<()>>>()
+    })?;
+    ctx.report("project", LABEL, 1.0);
+    Ok(())
 }

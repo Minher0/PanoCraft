@@ -22,3 +22,4 @@ pub mod fill;
 pub mod lama;
 pub mod export;
 pub mod project;
+pub mod sphere;

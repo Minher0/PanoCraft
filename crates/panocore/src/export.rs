@@ -1,7 +1,8 @@
 //! Writing the final panorama: JPEG (with GPano XMP for 360° viewers), PNG, TIFF.
 
+use crate::job::JobCtx;
 use anyhow::{bail, Context, Result};
-use image::{DynamicImage, RgbImage};
+use image::{DynamicImage, GenericImageView, Rgb, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::Path;
@@ -88,21 +89,93 @@ fn insert_xmp(jpeg: &[u8], xmp: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Flattens alpha onto black.
-fn to_rgb8(img: &DynamicImage) -> RgbImage {
-    let rgba = img.to_rgba8();
-    RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
-        let p = rgba.get_pixel(x, y);
-        let a = p[3] as u32;
-        image::Rgb([(p[0] as u32 * a / 255) as u8, (p[1] as u32 * a / 255) as u8, (p[2] as u32 * a / 255) as u8])
-    })
+/// The image flattened onto black, as read by the JPEG encoder; tells how far
+/// it has read.
+struct Flat<'a> {
+    img: &'a RgbaImage,
+    row: std::cell::Cell<u32>,
+    ctx: &'a JobCtx,
 }
 
-pub fn save(img: &DynamicImage, path: &Path, format: Format, jpeg_quality: u8, gpano: Option<GPano>) -> Result<()> {
+impl GenericImageView for Flat<'_> {
+    type Pixel = Rgb<u8>;
+
+    fn dimensions(&self) -> (u32, u32) {
+        self.img.dimensions()
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Rgb<u8> {
+        if y >= self.row.get() + 64 {
+            self.row.set(y);
+            self.ctx.report("save", SAVING, y as f32 / self.img.height() as f32);
+        }
+        let p = self.img.get_pixel(x, y);
+        let a = p[3] as u32;
+        Rgb([(p[0] as u32 * a / 255) as u8, (p[1] as u32 * a / 255) as u8, (p[2] as u32 * a / 255) as u8])
+    }
+}
+
+const SAVING: &str = "Enregistrement du fichier…";
+
+/// Tells how much has been written, and stops when the job is cancelled.
+struct Counted<'a, W> {
+    inner: W,
+    written: u64,
+    /// Uncompressed size: what is written is at most that.
+    most: u64,
+    told: u64,
+    ctx: &'a JobCtx,
+}
+
+impl<W: Write> Write for Counted<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.ctx.is_cancelled() {
+            return Err(std::io::Error::other("annulé"));
+        }
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        if self.written >= self.told + 2_000_000 {
+            self.told = self.written;
+            // photographs shrink to about 60 %
+            let share = |b: u64| 1.0 - (-3.0 * b as f32 / (0.6 * self.most.max(1) as f32)).exp();
+            self.ctx.detail("save", SAVING, format!("{} Mo écrits", self.written / 1_000_000), share(self.written), share(self.written + 2_000_000));
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W: std::io::Seek> std::io::Seek for Counted<'_, W> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(to)
+    }
+}
+
+pub fn save(img: &DynamicImage, path: &Path, format: Format, jpeg_quality: u8, gpano: Option<GPano>, ctx: &JobCtx) -> Result<()> {
+    ctx.report("save", SAVING, 0.0);
+    let r = write(img, path, format, jpeg_quality, gpano, ctx);
+    if r.is_err() {
+        let _ = std::fs::remove_file(part(path, format));
+        ctx.check()?;
+    }
+    r
+}
+
+/// Written under this name until complete.
+fn part(path: &Path, format: Format) -> std::path::PathBuf {
+    path.with_extension(format!("{}.part", format.extension()))
+}
+
+fn write(img: &DynamicImage, path: &Path, format: Format, jpeg_quality: u8, gpano: Option<GPano>, ctx: &JobCtx) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension(format!("{}.part", format.extension()));
+    let tmp = part(path, format);
+    let most = img.width() as u64 * img.height() as u64 * if matches!(img, DynamicImage::ImageRgba16(_)) { 6 } else { 3 };
+    let counted = |f: std::fs::File| Counted { inner: std::io::BufWriter::new(f), written: 0, most, told: 0, ctx };
     match format {
         Format::Jpeg => {
             if img.width() > 65_535 || img.height() > 65_535 {
@@ -110,7 +183,12 @@ pub fn save(img: &DynamicImage, path: &Path, format: Format, jpeg_quality: u8, g
             }
             let mut buf = Vec::new();
             let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, jpeg_quality.clamp(1, 100));
-            enc.encode_image(&to_rgb8(img))?;
+            let rgba = match img {
+                DynamicImage::ImageRgba8(i) => std::borrow::Cow::Borrowed(i),
+                other => std::borrow::Cow::Owned(other.to_rgba8()),
+            };
+            enc.encode_image(&Flat { img: &rgba, row: Default::default(), ctx })?;
+            ctx.check()?;
             if let Some(g) = gpano {
                 buf = insert_xmp(&buf, &g.xmp())?;
             }
@@ -118,17 +196,18 @@ pub fn save(img: &DynamicImage, path: &Path, format: Format, jpeg_quality: u8, g
         }
         Format::Png => {
             let img = if img.color().has_alpha() && img.to_rgba8().pixels().all(|p| p[3] == 255) { DynamicImage::ImageRgb8(img.to_rgb8()) } else { img.clone() };
-            img.save_with_format(&tmp, image::ImageFormat::Png)?;
+            let mut f = counted(std::fs::File::create(&tmp)?);
+            img.write_to(&mut f, image::ImageFormat::Png)?;
+            f.flush()?;
         }
-        Format::Tiff => write_tiff(img, &tmp)?,
+        Format::Tiff => write_tiff(img, counted(std::fs::File::create(&tmp)?))?,
     }
     std::fs::rename(&tmp, path).with_context(|| format!("écriture de {}", path.display()))?;
     Ok(())
 }
 
-fn write_tiff(img: &DynamicImage, path: &Path) -> Result<()> {
+fn write_tiff<W: Write + std::io::Seek>(img: &DynamicImage, f: W) -> Result<()> {
     use tiff::encoder::{Compression, TiffEncoder};
-    let f = std::io::BufWriter::new(std::fs::File::create(path)?);
     // classic TIFF is limited to 4 GB
     if img.width() as u64 * img.height() as u64 * 8 > 3_500_000_000 {
         write_tiff_with(TiffEncoder::new_big(f)?.with_compression(Compression::Lzw), img)
@@ -169,12 +248,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("panocraft-test-{}", std::process::id()));
         let img = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(64, 32, image::Rgba([10, 20, 30, 255])));
         let p = dir.join("x.jpg");
-        save(&img, &p, Format::Jpeg, 90, Some(GPano { full_width: 64, full_height: 32, left: 0, top: 0, width: 64, height: 32 })).unwrap();
+        save(&img, &p, Format::Jpeg, 90, Some(GPano { full_width: 64, full_height: 32, left: 0, top: 0, width: 64, height: 32 }), &JobCtx::silent()).unwrap();
         let bytes = std::fs::read(&p).unwrap();
         assert!(bytes.windows(14).any(|w| w == b"GPano:Projecti"));
         let back = image::open(&p).unwrap();
         assert_eq!((back.width(), back.height()), (64, 32));
-        save(&img, &dir.join("x.tif"), Format::Tiff, 0, None).unwrap();
+        save(&img, &dir.join("x.tif"), Format::Tiff, 0, None, &JobCtx::silent()).unwrap();
         assert_eq!(image::open(dir.join("x.tif")).unwrap().width(), 64);
         let _ = std::fs::remove_dir_all(dir);
     }

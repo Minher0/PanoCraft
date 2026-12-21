@@ -306,6 +306,25 @@ impl Pto {
         g
     }
 
+    /// Copy for rendering `images` only: every image carries its own values
+    /// (no more links to the others), control points are dropped.
+    pub fn only(&self, images: &[usize]) -> Pto {
+        let all = self.images();
+        let own = |i: usize| -> Option<Params> {
+            let mut p = all.get(i).copied()?.clone();
+            for (key, value) in p.tokens.iter_mut() {
+                if let Some(from) = value.strip_prefix('=').and_then(|v| v.parse::<usize>().ok()) {
+                    *value = all.get(from).and_then(|q| q.get(key)).unwrap_or("0").to_string();
+                }
+            }
+            Some(p)
+        };
+        let mut lines: Vec<Line> = self.p().cloned().map(Line::P).into_iter().collect();
+        lines.extend(self.lines.iter().filter(|l| matches!(l, Line::Other(t) if t.starts_with("m "))).cloned());
+        lines.extend(images.iter().filter_map(|&i| own(i)).map(Line::I));
+        Pto { lines }
+    }
+
     /// Copy of the project pointing at downscaled proxy images.
     ///
     /// `proxies[i] = (path, scale)` where `scale` is proxy size / original size.
@@ -408,5 +427,14 @@ mod tests {
         pto.lines.push(Line::I(Params::parse("w10 h10 n\"x.jpg\"")));
         let g = pto.connected_groups();
         assert_eq!(g, vec![vec![0, 1], vec![2]]);
+    }
+
+    #[test]
+    fn images_taken_apart_keep_their_values() {
+        let p = Pto::parse("p f2 w100 h50 v360\nm i0\n\ni w10 h5 v70 a0.1 y1 n\"a.jpg\"\ni w10 h5 v=0 a=0 y2 n\"b.jpg\"\ni w20 h9 v30 a0 y3 n\"c.jpg\"\ni w20 h9 v=2 a=2 y4 n\"d.jpg\"\nc n0 N1 x1 y1 X2 Y2 t0\n");
+        let q = p.only(&[1, 3]);
+        assert_eq!(q.image_count(), 2);
+        assert_eq!((q.image_f64(0, "v"), q.image_f64(0, "a"), q.image_f64(1, "v"), q.image_f64(1, "y")), (Some(70.0), Some(0.1), Some(30.0), Some(4.0)));
+        assert!(!q.to_text().contains('=') && q.control_point_count() == 0 && q.canvas() == (100, 50));
     }
 }
