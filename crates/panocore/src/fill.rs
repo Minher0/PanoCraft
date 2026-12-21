@@ -242,8 +242,9 @@ pub fn fill(img: &mut RgbaImage, inpainter: Option<&mut dyn Inpainter>, opts: Fi
         anyhow::bail!("Rien à compléter : l'image est vide.");
     }
     ctx.report("fill", LABEL, 0.0);
-    // the blend seam often leaves a dark/soft rim: re-create a few pixels around holes
-    let ring = (w.max(h) / 2000).clamp(2, 12);
+    // the blend often leaves a dark rim, which would be taken for a thing to
+    // continue: re-create a few pixels around holes
+    let ring = (w.max(h) / 1000).clamp(5, 12);
     let lvl = dilate_levels(&holes, w, h, ring, opts.wrap);
     let mut region: Vec<bool> = lvl.iter().map(|&l| l != u8::MAX).collect();
     let mut orig = Rgbf::from_rgba(img);
@@ -635,8 +636,9 @@ mod tests {
             let n = fill(&mut img, Some(&mut inp), FillOptions { wrap: true, full_sphere: false, work_size: 512 }, &JobCtx::silent()).unwrap();
             assert_eq!(n, 2400 + 400 + 1200 + 4000 * top as usize);
             assert!(img.pixels().all(|p| p[3] == 255));
-            // one window for each group of holes, pixel for pixel (ring included)
-            assert!((2800..4000).contains(&inp.0[0]) && (1200..2000).contains(&inp.0[1]), "{:?}", &inp.0[..2]);
+            // one window for each group of holes, pixel for pixel, with a rim of
+            // 5 pixels: 70 × 50 + 30 × 30, then 50 × 40
+            assert_eq!(inp.0[..2], [4400, 2000]);
             assert_eq!(inp.0.len() == 2, top == 0);
             for (x, y) in [(1030, 1520), (1110, 1510), (5, 915), (3990, 915)] {
                 assert!((img.get_pixel(x, y)[0] as i32 - 128).abs() <= 1, "{x},{y}");

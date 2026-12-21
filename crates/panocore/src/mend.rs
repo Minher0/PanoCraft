@@ -15,12 +15,17 @@ use std::path::PathBuf;
 
 /// Brightest channel (0–255) of a pixel enblend left empty.
 const BLACK: f32 = 2.0;
+/// The core of a hole is darker than this share of the darkest image showing
+/// the place (in small ones, the colours around have leaked in a little).
+const CORE: f32 = 0.12;
 /// A layer at least this bright there is not black.
 const LIT: u8 = 24;
 /// Around the black core of a hole, whatever is darker than this share of the
 /// darkest image showing the place belongs to the hole.
 const SHARE: f32 = 0.6;
-/// Smallest hole worth repairing (pixels).
+/// Holes of a single pixel exist too (dotted lines along a seam). With more
+/// holes than this, something else is going on: only the larger ones are repaired.
+const MANY_HOLES: usize = 3000;
 const MIN_AREA: usize = 6;
 /// The colours right around a hole are already altered: this many pixels more
 /// are replaced…
@@ -131,7 +136,7 @@ fn mend_with(canvas: &mut Canvas, count: usize, load: &(dyn Fn(usize) -> Result<
             let v = if p[3] < 128.0 { 0.0 } else { brightest(p) };
             match f {
                 u8::MAX if v <= BLACK => 3,
-                LIT.. if v <= BLACK => 2,
+                LIT.. if v <= (CORE * f as f32).max(BLACK) => 2,
                 LIT.. if v < SHARE * f as f32 => 1,
                 _ => 0,
             }
@@ -172,7 +177,7 @@ fn mend_with(canvas: &mut Canvas, count: usize, load: &(dyn Fn(usize) -> Result<
     let mut cache: std::collections::HashMap<usize, Layer> = Default::default();
     let mut mended = 0;
     for pixels in &holes {
-        if pixels.iter().filter(|&&i| state[i] == 2).count() < MIN_AREA {
+        if holes.len() > MANY_HOLES && pixels.len() < MIN_AREA {
             continue;
         }
         // the hole and a little more; then the ring around
@@ -291,10 +296,11 @@ mod tests {
 
     #[test]
     fn black_patches_covered_by_an_image_are_filled() {
-        let mut c = result(|x, y| (80..110).contains(&x) && (50..50 + (x - 80)).contains(&y));
+        // a triangle, and a dotted line
+        let mut c = result(|x, y| (80..110).contains(&x) && (50..50 + (x - 80)).contains(&y) || y == 30 && [150, 152, 154, 156, 158].contains(&x));
         // the layers are 12 levels brighter than the result
         let n = run(&mut c, &|i| if i == 0 { layer(0, 0, 100, 140, 12) } else { layer(60, 0, 160, 140, 12) });
-        assert_eq!(n, 1);
+        assert_eq!(n, 6);
         for y in 20..120i64 {
             for x in 10..210i64 {
                 let v = get(&c.img, (x - 10) as u32, (y - 20) as u32)[0];
@@ -305,14 +311,16 @@ mod tests {
 
     #[test]
     fn a_hole_in_a_white_sky_is_filled_to_its_grey_rim() {
+        for core in [0, 20] {
         let img = RgbaImage::from_fn(200, 100, |i, _| {
-            let v = match i { 90..=109 => 0, 86..=113 => 90, _ => 255 };
+            let v = match i { 90..=109 => core, 86..=113 => 90, _ => 255 };
             Rgba([v, v, v, 255])
         });
         let mut c = Canvas { img: DynamicImage::ImageRgba8(img), x: 0, y: 0 };
         let n = run(&mut c, &|_| Layer { x: 0, y: 0, img: DynamicImage::ImageRgba8(RgbaImage::from_pixel(200, 100, Rgba([255; 4]))) });
         assert_eq!(n, 1);
         assert!(c.img.to_rgba8().pixels().all(|p| p[0] >= 254));
+        }
     }
 
     #[test]
