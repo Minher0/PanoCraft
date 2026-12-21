@@ -1,23 +1,23 @@
 //! Turning a video sweep into a set of panorama frames.
 //!
 //! 1. `probe`: size, duration, frame rate, rotation (ffmpeg).
-//! 2. `analyze`: decodes a small grey version of every frame, measures the
-//!    camera motion between consecutive frames (phase correlation) and the
-//!    sharpness of each frame (variance of the Laplacian).
-//! 3. `select`: keeps one frame every `step` × frame size of camera travel,
-//!    picking the sharpest candidate around each target position.
+//! 2. `analyze`: decodes a small grey version of the frames, measures their
+//!    sharpness (variance of the Laplacian), the field of view if unknown, and
+//!    the camera's 3-D orientation in every frame ([`crate::motion`]).
+//! 3. `select`: keeps the sharpest frames that each add a share of new view
+//!    on the sphere, whatever path the camera took.
 //! 4. `extract`: decodes only the selected frames at full resolution.
 
 use crate::engine::Engine;
 use crate::job::{Cancelled, JobCtx};
 use anyhow::{anyhow, bail, Context, Result};
-use rustfft::num_complex::Complex32;
-use rustfft::{Fft, FftPlanner};
+use crate::motion::{self, Clip, Lens};
+use crate::rot::{self, M3};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoInfo {
@@ -121,43 +121,158 @@ impl TimeRange {
     }
 }
 
-/// Per-frame measurements.
+/// One analysed frame.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct FrameStat {
-    /// Cumulated camera travel, in frame widths/heights.
-    pub x: f32,
-    pub y: f32,
+    /// Frame number in the video (within the analysed range).
+    pub index: usize,
+    /// Its time, seconds from the start of the range (NaN if unknown).
+    #[serde(default)]
+    pub time: f64,
+    /// Camera orientation (world → camera, see [`crate::rot`]), levelled: the
+    /// world's z axis points up.
+    pub cam: M3,
     pub sharpness: f32,
-    /// Reliability of the motion estimate between this frame and the previous one (0..1).
+    /// Reliability of the orientation estimate (0..1; 0: extrapolated).
     pub confidence: f32,
+    /// Picture motion since the previous analysed frame, in frame widths.
+    pub speed: f32,
+}
+
+/// Camera motion through the video.
+#[derive(Debug, Clone)]
+pub struct Motion {
+    pub frames: Vec<FrameStat>,
+    /// Horizontal field of view of the frames, degrees.
+    pub hfov: f64,
+    /// `hfov` was measured from the motion (not given nor assumed).
+    pub hfov_measured: bool,
+    /// Camera model at the analysis size.
+    pub lens: Lens,
+}
+
+impl Motion {
+    pub fn cams(&self) -> Vec<M3> {
+        self.frames.iter().map(|f| f.cam).collect()
+    }
+
+    /// Hugin's (yaw, pitch, roll) of a frame.
+    pub fn hugin(&self, i: usize) -> [f64; 3] {
+        let (y, p, r) = rot::to_hugin(&self.frames[i].cam);
+        [y, p, r]
+    }
 }
 
 pub const ANALYSIS_WIDTH: u32 = 256;
+/// Most frames kept in memory for the analysis (longer videos are sampled).
+const MAX_ANALYSIS_FRAMES: usize = 2400;
 
-/// Decodes a small grey version of the video and measures motion and sharpness.
-pub fn analyze(engine: &Engine, path: &Path, info: &VideoInfo, range: TimeRange, ctx: &JobCtx) -> Result<Vec<FrameStat>> {
+/// Decodes a small grey version of the video and measures sharpness, field
+/// of view (when `hfov` is None) and the camera orientation of each frame.
+pub fn analyze(engine: &Engine, path: &Path, info: &VideoInfo, range: TimeRange, fisheye: bool, hfov: Option<f64>, ctx: &JobCtx) -> Result<Motion> {
     let aw = ANALYSIS_WIDTH.min(info.width.max(16)) & !1;
     let ah = (((aw as f64) * info.height as f64 / info.width as f64).round() as u32).max(16) & !1;
-    let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
+    let span = range.end.unwrap_or(info.duration) - range.start.unwrap_or(0.0);
+    let expected = (span.max(0.1) * info.fps).max(1.0);
+    let every = ((expected / MAX_ANALYSIS_FRAMES as f64).ceil() as usize).max(1);
+    let (w, h) = (aw as usize, ah as usize);
+    let decode = ctx.sub(0.0, 0.6);
+    // the graphics card decodes 4K HEVC much faster; plain decoding if it fails
+    let (data, sharpness, times) = match decode_small(engine, path, range, w, h, every, expected, true, &decode) {
+        Ok(d) if !d.1.is_empty() => d,
+        Err(e) if crate::job::is_cancelled(&e) => return Err(e),
+        _ => decode_small(engine, path, range, w, h, every, expected, false, &decode)?,
+    };
+    let n = sharpness.len();
+    if n == 0 {
+        bail!("Impossible de décoder la vidéo (format non pris en charge ?)");
+    }
+    let clip = Clip { w, h, data, len: n };
+
+    ctx.report("video", "Mesure du champ de vision…", 0.6);
+    let measured = if hfov.is_none() && n >= 10 { motion::estimate_hfov(&clip, fisheye) } else { None };
+    ctx.check()?;
+    let hfov_used = hfov.or(measured).unwrap_or_else(|| hfov_for(info, if fisheye { 120.0 } else { PHONE_VIDEO_HFOV }));
+    let lens = Lens::new(fisheye, hfov_used, w as f64, h as f64);
+
+    let tracking = ctx.sub(0.7, 0.85);
+    let mut track = motion::track(&clip, lens, &|p| tracking.report("video", "Suivi du mouvement de la caméra…", p));
+    ctx.check()?;
+    // a few % off on the field of view and a full turn drifts by 20°: measure
+    // it again on frames far apart, now that the motion is known
+    ctx.report("video", "Mesure du champ de vision…", 0.85);
+    let mut hfov_used = hfov_used;
+    let mut lens = lens;
+    let mut measured = measured.is_some();
+    if let Some(f) = motion::refine_hfov(&clip, fisheye, hfov_used, &track) {
+        if (f / hfov_used - 1.0).abs() > 0.01 {
+            hfov_used = f;
+            lens = Lens::new(fisheye, f, w as f64, h as f64);
+            let tracking = ctx.sub(0.88, 1.0);
+            track = motion::track(&clip, lens, &|p| tracking.report("video", "Suivi du mouvement de la caméra…", p));
+        }
+        measured = true;
+    }
+    ctx.check()?;
+    // level the world: z up
+    let up = rot::level_up(&track.cams);
+    let m = rot::align_vectors(up, rot::UP);
+    let mt = rot::transpose(&m);
+    let frames = (0..n)
+        .map(|i| FrameStat {
+            index: i * every,
+            time: if times.len() == n { times[i] } else { f64::NAN },
+            cam: rot::orthonormalize(&rot::mul(&track.cams[i], &mt)),
+            sharpness: sharpness[i],
+            confidence: track.confidence[i],
+            speed: track.speed[i],
+        })
+        .collect();
+    ctx.report("video", "Suivi du mouvement de la caméra…", 1.0);
+    Ok(Motion { frames, hfov: hfov_used, hfov_measured: measured, lens })
+}
+
+/// Decodes every `every`-th frame as a small grey picture: pixels, sharpness
+/// and time of each.
+#[allow(clippy::too_many_arguments)]
+fn decode_small(engine: &Engine, path: &Path, range: TimeRange, w: usize, h: usize, every: usize, expected: f64, hw: bool, ctx: &JobCtx) -> Result<(Vec<u8>, Vec<f32>, Vec<f64>)> {
+    let mut args: Vec<String> = vec!["-hide_banner".into(), "-nostats".into(), "-loglevel".into(), "info".into()];
+    if hw {
+        args.extend(["-hwaccel".into(), "auto".into()]);
+    }
     args.extend(range.ffmpeg_input_args());
     args.push("-i".into());
     args.push(path.to_string_lossy().into_owned());
     args.extend(range.ffmpeg_output_args());
     args.extend(["-an", "-sn", "-vf"].iter().map(|s| s.to_string()));
-    args.push(format!("scale={aw}:{ah}:flags=area,format=gray"));
+    // showinfo: the time of each frame, to extract the chosen ones by seeking
+    let scale = format!("showinfo,scale={w}:{h}:flags=area,format=gray");
+    args.push(if every > 1 { format!("select='not(mod(n,{every}))',{scale}") } else { scale });
     args.extend(["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gray", "-"].iter().map(|s| s.to_string()));
-    let mut child = engine.command("ffmpeg").args(&args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| anyhow!("impossible de lancer ffmpeg : {e}"))?;
+    let mut child = engine.command("ffmpeg").args(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| anyhow!("impossible de lancer ffmpeg : {e}"))?;
     let mut stdout = child.stdout.take().unwrap();
-    let span = range.end.unwrap_or(info.duration) - range.start.unwrap_or(0.0);
-    let expected = (span.max(0.1) * info.fps).max(1.0) as f32;
-
-    let pc = PhaseCorrelator::new(aw as usize, ah as usize);
-    let frame_len = (aw * ah) as usize;
-    let mut buf = vec![0u8; frame_len];
-    let mut stats = Vec::new();
-    let mut prev: Option<Vec<Complex32>> = None;
-    let (mut x, mut y) = (0f32, 0f32);
-    let mut last_motion = (0f32, 0f32);
+    let stderr = child.stderr.take().unwrap();
+    let times_reader = std::thread::spawn(move || {
+        let mut times = Vec::new();
+        let mut r = std::io::BufReader::new(stderr);
+        let mut line = Vec::new();
+        while let Ok(n) = std::io::BufRead::read_until(&mut r, b'\n', &mut line) {
+            if n == 0 {
+                break;
+            }
+            let l = String::from_utf8_lossy(&line);
+            if l.contains("showinfo") {
+                if let Some(t) = l.split("pts_time:").nth(1).and_then(|v| v.split_whitespace().next()).and_then(|v| v.parse::<f64>().ok()) {
+                    times.push(t);
+                }
+            }
+            line.clear();
+        }
+        times
+    });
+    let mut buf = vec![0u8; w * h];
+    let mut data = Vec::new();
+    let mut sharpness = Vec::new();
     loop {
         if ctx.is_cancelled() {
             let _ = child.kill();
@@ -167,32 +282,24 @@ pub fn analyze(engine: &Engine, path: &Path, info: &VideoInfo, range: TimeRange,
         match stdout.read_exact(&mut buf) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.into());
+            }
         }
-        let sharp = laplacian_variance(&buf, aw as usize, ah as usize);
-        let spec = pc.spectrum(&buf);
-        let mut conf = 1.0;
-        if let Some(p) = &prev {
-            let (dx, dy, c) = pc.correlate(p, &spec);
-            conf = c;
-            // an unreliable estimate (blur, featureless sky…) keeps the previous velocity
-            let m = if c >= 0.03 { (dx / aw as f32, dy / ah as f32) } else { last_motion };
-            last_motion = m;
-            x += m.0;
-            y += m.1;
-        }
-        prev = Some(spec);
-        stats.push(FrameStat { x, y, sharpness: sharp, confidence: conf });
-        if stats.len() % 10 == 0 {
-            ctx.report("video", "Analyse du mouvement de la caméra…", stats.len() as f32 / expected);
+        sharpness.push(laplacian_variance(&buf, w, h));
+        data.extend_from_slice(&buf);
+        if sharpness.len() % 10 == 0 {
+            ctx.report("video", "Lecture de la vidéo…", (sharpness.len() * every) as f32 / expected as f32);
         }
     }
-    let _ = child.wait();
-    if stats.is_empty() {
-        bail!("Impossible de décoder la vidéo (format non pris en charge ?)");
+    let status = child.wait()?;
+    let times = times_reader.join().unwrap_or_default();
+    if !status.success() {
+        bail!("ffmpeg a échoué");
     }
-    ctx.report("video", "Analyse du mouvement de la caméra…", 1.0);
-    Ok(stats)
+    Ok((data, sharpness, times))
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -209,131 +316,122 @@ impl Default for SelectOptions {
     }
 }
 
-/// Angular geometry of a video frame.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct FrameGeom {
-    /// Field of view of the frame, degrees.
-    pub hfov: f64,
-    pub vfov: f64,
-    /// Rotation that moves the image content by one frame width / height
-    /// (measured at the centre of the frame), degrees.
-    pub deg_per_width: f64,
-    pub deg_per_height: f64,
+/// Total picture motion, in frame widths.
+pub fn travel(frames: &[FrameStat]) -> f32 {
+    frames.iter().skip(1).map(|f| f.speed).sum()
 }
 
-impl FrameGeom {
-    pub fn new(info: &VideoInfo, hfov: f64, fisheye: bool) -> FrameGeom {
-        let aspect = info.height as f64 / info.width.max(1) as f64;
-        let h = hfov.to_radians();
-        let (vfov, dpw) = if fisheye {
-            (hfov * aspect, hfov)
-        } else {
-            ((2.0 * ((h / 2.0).tan() * aspect).atan()).to_degrees(), (2.0 * (h / 2.0).tan()).to_degrees())
-        };
-        FrameGeom { hfov, vfov, deg_per_width: dpw, deg_per_height: dpw * aspect }
-    }
+/// The sphere of view directions, cut in cells of `CELL` degrees.
+const CELL: f64 = 1.5;
+
+struct Sphere {
+    dirs: Vec<rot::V3>,
+    area: Vec<f32>,
 }
 
-/// Camera orientation (yaw, pitch in degrees, Hugin's convention: yaw to the
-/// right and pitch up are positive) of every frame, from the image motion: a
-/// yaw step moves the image less when the camera looks up or down.
-pub fn orientations(stats: &[FrameStat], g: FrameGeom) -> Vec<(f64, f64)> {
-    let mut out = Vec::with_capacity(stats.len());
-    let mut yaw = 0.0;
-    for (i, s) in stats.iter().enumerate() {
-        // the measured shift is positive when the camera tilts down
-        let pitch = (-s.y as f64 * g.deg_per_height).clamp(-90.0, 90.0);
-        if i > 0 {
-            let c = pitch.to_radians().cos().max(0.15);
-            yaw += (s.x - stats[i - 1].x) as f64 * g.deg_per_width / c;
-        }
-        out.push((yaw, pitch));
-    }
-    out
-}
-
-fn dist(a: &FrameStat, b: &FrameStat) -> f32 {
-    ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
-}
-
-/// Total camera travel, in frame sizes.
-pub fn travel(stats: &[FrameStat]) -> f32 {
-    stats.windows(2).map(|w| dist(&w[0], &w[1])).sum()
-}
-
-/// What the kept frames already show, on a yaw/pitch grid.
-struct Coverage {
-    cell: f64,
-    yaw0: f64,
-    w: usize,
-    h: usize,
-    wrap: bool,
-    grid: Vec<bool>,
-    g: FrameGeom,
-}
-
-impl Coverage {
-    fn new(ori: &[(f64, f64)], g: FrameGeom) -> Coverage {
-        let cell = 1.5;
-        let (lo, hi) = ori.iter().fold((f64::MAX, f64::MIN), |(lo, hi), o| (lo.min(o.0), hi.max(o.0)));
-        // a full turn: yaw wraps around
-        let wrap = hi - lo + g.hfov >= 360.0;
-        let (yaw0, span) = if wrap { (0.0, 360.0) } else { (lo - g.hfov * 2.0, hi - lo + g.hfov * 4.0) };
-        let w = (span / cell).ceil() as usize;
-        let h = (180.0 / cell).ceil() as usize;
-        Coverage { cell, yaw0, w, h, wrap, grid: vec![false; w * h], g }
-    }
-
-    /// Cells seen by a frame looking at (yaw, pitch).
-    fn cells(&self, yaw: f64, pitch: f64, mut f: impl FnMut(usize)) {
-        let (top, bottom) = ((pitch + self.g.vfov / 2.0).min(90.0), (pitch - self.g.vfov / 2.0).max(-90.0));
-        let r0 = ((90.0 - top) / self.cell) as usize;
-        let r1 = (((90.0 - bottom) / self.cell) as usize).min(self.h - 1);
-        // the frame spans more yaw away from the horizon
-        let half = (self.g.hfov / 2.0 / pitch.to_radians().cos().max(0.05)).min(180.0);
-        let c0 = ((yaw - half - self.yaw0) / self.cell).floor() as i64;
-        let c1 = ((yaw + half - self.yaw0) / self.cell).floor() as i64;
-        for r in r0..=r1 {
-            for c in c0..=c1 {
-                let c = if self.wrap { c.rem_euclid(self.w as i64) } else { c.clamp(0, self.w as i64 - 1) };
-                f(r * self.w + c as usize);
+impl Sphere {
+    fn new() -> Sphere {
+        let cols = (360.0 / CELL) as usize;
+        let rows = (180.0 / CELL) as usize;
+        let mut dirs = Vec::with_capacity(cols * rows);
+        let mut area = Vec::with_capacity(cols * rows);
+        for r in 0..rows {
+            let lat = 90.0 - (r as f64 + 0.5) * CELL;
+            for c in 0..cols {
+                let lon = -180.0 + (c as f64 + 0.5) * CELL;
+                dirs.push(rot::direction(lon, lat));
+                area.push(lat.to_radians().cos() as f32);
             }
         }
+        Sphere { dirs, area }
     }
 
-    fn new_fraction(&self, o: (f64, f64)) -> f64 {
-        let (mut n, mut new) = (0usize, 0usize);
-        self.cells(o.0, o.1, |i| {
-            n += 1;
-            if !self.grid[i] {
-                new += 1;
+    /// Cells within `d` cells of one not in `seen` (longitude wraps).
+    fn near_unseen(&self, seen: &[bool], d: i64) -> Vec<bool> {
+        let cols = (360.0 / CELL) as i64;
+        let rows = (180.0 / CELL) as i64;
+        let mut out = vec![false; seen.len()];
+        for r in 0..rows {
+            for c in 0..cols {
+                if seen[(r * cols + c) as usize] {
+                    continue;
+                }
+                for dr in -d..=d {
+                    let rr = r + dr;
+                    if rr < 0 || rr >= rows {
+                        continue;
+                    }
+                    for dc in -d..=d {
+                        out[(rr * cols + (c + dc).rem_euclid(cols)) as usize] = true;
+                    }
+                }
             }
-        });
-        if n == 0 {
+        }
+        out
+    }
+
+    /// Cells seen by each camera.
+    fn footprints(&self, cams: &[M3], lens: &Lens) -> Vec<Vec<u16>> {
+        let reach = (lens.corner_angle() + (CELL * 1.5).to_radians()).min(std::f64::consts::PI).cos();
+        cams.par_iter()
+            .map(|c| {
+                let fwd = rot::forward(c);
+                (0..self.dirs.len())
+                    .filter(|&k| {
+                        let d = self.dirs[k];
+                        rot::dot(d, fwd) >= reach && lens.project(rot::apply(c, d)).is_some_and(|p| lens.inside(p))
+                    })
+                    .map(|k| k as u16)
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+/// What the kept frames already show.
+struct Coverage<'a> {
+    sphere: &'a Sphere,
+    fps: &'a [Vec<u16>],
+    covered: Vec<bool>,
+}
+
+impl<'a> Coverage<'a> {
+    fn new(sphere: &'a Sphere, fps: &'a [Vec<u16>]) -> Self {
+        Coverage { sphere, fps, covered: vec![false; sphere.dirs.len()] }
+    }
+
+    /// Share (by area) of frame `i`'s view not covered yet.
+    fn new_fraction(&self, i: usize) -> f64 {
+        let (mut all, mut new) = (0f64, 0f64);
+        for &k in &self.fps[i] {
+            let a = self.sphere.area[k as usize] as f64;
+            all += a;
+            if !self.covered[k as usize] {
+                new += a;
+            }
+        }
+        if all <= 0.0 {
             0.0
         } else {
-            new as f64 / n as f64
+            new / all
         }
     }
 
-    fn mark(&mut self, o: (f64, f64)) {
-        let mut cells = Vec::new();
-        self.cells(o.0, o.1, |i| cells.push(i));
-        for i in cells {
-            self.grid[i] = true;
+    fn mark(&mut self, i: usize) {
+        for &k in &self.fps[i] {
+            self.covered[k as usize] = true;
         }
     }
 }
 
 /// Frames taken while the camera moved much faster than the rest of the sweep
 /// (a quick swing): they are smeared by motion blur, their features unreliable.
-pub fn motion_blurred(stats: &[FrameStat]) -> Vec<bool> {
-    let n = stats.len();
+pub fn motion_blurred(frames: &[FrameStat]) -> Vec<bool> {
+    let n = frames.len();
     if n < 3 {
         return vec![false; n];
     }
-    let step: Vec<f32> = (0..n).map(|i| if i == 0 { dist(&stats[0], &stats[1]) } else { dist(&stats[i - 1], &stats[i]) }).collect();
-    let speed: Vec<f32> = (0..n).map(|i| step[i].max(step[(i + 1).min(n - 1)])).collect();
+    let speed: Vec<f32> = (0..n).map(|i| frames[i].speed.max(frames[(i + 1).min(n - 1)].speed)).collect();
     let mut moving: Vec<f32> = speed.iter().copied().filter(|&v| v > 0.002).collect();
     if moving.is_empty() {
         return vec![false; n];
@@ -346,34 +444,50 @@ pub fn motion_blurred(stats: &[FrameStat]) -> Vec<bool> {
 
 /// Blurry frames (e.g. during a quick swing) whose view is already shown by
 /// sharp frames: useful to link the sweep, but better left out of the render.
-/// `ori`: final orientation of each frame, `blurred`: from [`motion_blurred`].
-pub fn redundant_blurry(ori: &[(f64, f64)], blurred: &[bool], geom: FrameGeom) -> Vec<usize> {
-    if ori.len() != blurred.len() || ori.len() < 3 {
+/// `cams`: final orientation of each frame, `blurred`: from [`motion_blurred`].
+pub fn redundant_blurry(cams: &[M3], blurred: &[bool], lens: &Lens) -> Vec<usize> {
+    if cams.len() != blurred.len() || cams.len() < 3 {
         return vec![];
     }
-    let sharp = |i: usize| !blurred[i];
-    let mut cov = Coverage::new(ori, geom);
-    for i in (0..ori.len()).filter(|&i| sharp(i)) {
-        cov.mark(ori[i]);
+    let sphere = Sphere::new();
+    let fps = sphere.footprints(cams, lens);
+    let mut cov = Coverage::new(&sphere, &fps);
+    for i in (0..cams.len()).filter(|&i| !blurred[i]) {
+        cov.mark(i);
     }
-    (0..ori.len()).filter(|&i| !sharp(i) && cov.new_fraction(ori[i]) < 0.2).collect()
+    (0..cams.len()).filter(|&i| blurred[i] && cov.new_fraction(i) < 0.2).collect()
 }
 
-/// Chooses the frames to stitch (sorted indices into `stats`).
+/// Share of the sphere seen somewhere in the video but by none of `sel`
+/// (with the frames' estimated orientations).
+pub fn missed_view(motion: &Motion, sel: &[usize]) -> f64 {
+    let sphere = Sphere::new();
+    let fps = sphere.footprints(&motion.cams(), &motion.lens);
+    let mut all = Coverage::new(&sphere, &fps);
+    (0..motion.frames.len()).for_each(|i| all.mark(i));
+    let mut some = Coverage::new(&sphere, &fps);
+    sel.iter().for_each(|&i| some.mark(i));
+    let total: f64 = sphere.area.iter().map(|&a| a as f64).sum();
+    (0..sphere.dirs.len()).filter(|&k| all.covered[k] && !some.covered[k]).map(|k| sphere.area[k] as f64).sum::<f64>() / total
+}
+
+/// Chooses the frames to stitch (sorted positions in `motion.frames`).
 ///
 /// Works on what the camera *saw*, not on the path it took: a frame is kept
 /// when ~`step` of it is new while still overlapping what is covered, so going
-/// back and forth, pausing, changing speed or sweeping several rows neither
-/// leaves gaps nor piles up duplicates. Quick swings are sampled more densely.
-pub fn select(stats: &[FrameStat], opts: SelectOptions, geom: FrameGeom) -> Result<Vec<usize>> {
-    let n = stats.len();
-    if n < 2 || travel(stats) < 0.3 {
+/// back and forth, pausing, changing speed, sweeping several rows or looking
+/// straight up and down neither leaves gaps nor piles up duplicates. Quick
+/// swings are sampled more densely.
+pub fn select(motion: &Motion, opts: SelectOptions) -> Result<Vec<usize>> {
+    let frames = &motion.frames;
+    if frames.len() < 2 || travel(frames) < 0.3 {
         bail!("La vidéo ne contient pas assez de mouvement : balayez la scène lentement en tournant sur vous-même.");
     }
-    let ori = orientations(stats, geom);
+    let sphere = Sphere::new();
+    let fps = sphere.footprints(&motion.cams(), &motion.lens);
     let mut step = opts.step.clamp(0.05, 0.9) as f64;
     loop {
-        let sel = select_coverage(stats, &ori, geom, step);
+        let sel = select_coverage(frames, &motion.lens, &sphere, &fps, step);
         if sel.len() <= opts.max_frames.max(2) || step >= 0.85 {
             return Ok(sel);
         }
@@ -381,17 +495,16 @@ pub fn select(stats: &[FrameStat], opts: SelectOptions, geom: FrameGeom) -> Resu
     }
 }
 
-fn select_coverage(stats: &[FrameStat], ori: &[(f64, f64)], geom: FrameGeom, step: f64) -> Vec<usize> {
-    let n = stats.len();
-    let blurred = motion_blurred(stats);
-    let mut cov = Coverage::new(ori, geom);
-    let sharper = |a: usize, b: usize| stats[a].sharpness > stats[b].sharpness;
+fn select_coverage(frames: &[FrameStat], lens: &Lens, sphere: &Sphere, fps: &[Vec<u16>], step: f64) -> Vec<usize> {
+    let n = frames.len();
+    let blurred = motion_blurred(frames);
+    let mut cov = Coverage::new(sphere, fps);
+    let sharper = |a: usize, b: usize| frames[a].sharpness > frames[b].sharpness;
     // start: sharpest frame while the camera has barely moved
-    let first = (0..n)
-        .take_while(|&i| (ori[i].0 - ori[0].0).abs() < geom.hfov * 0.1 && (ori[i].1 - ori[0].1).abs() < geom.vfov * 0.1)
-        .fold(0, |b, i| if sharper(i, b) { i } else { b });
+    let still = 0.1 * lens.hfov().min(lens.vfov()).to_radians();
+    let first = (0..n).take_while(|&i| rot::angle_between(&frames[i].cam, &frames[0].cam) < still).fold(0, |b, i| if sharper(i, b) { i } else { b });
     let mut sel = vec![first];
-    cov.mark(ori[first]);
+    cov.mark(first);
     // best candidate since the last kept frame (enough new content, sharpest),
     // and the latest frame adding a little (fallback when the camera jumps);
     // each with the share of new content it had
@@ -403,14 +516,14 @@ fn select_coverage(stats: &[FrameStat], ori: &[(f64, f64)], geom: FrameGeom, ste
         }
         // motion-blurred frames match poorly: keep them closer together
         let t = if blurred[i] { step * 0.5 } else { step };
-        let nf = cov.new_fraction(ori[i]);
+        let nf = cov.new_fraction(i);
         // the camera turns back towards what is covered: keep the frame that
         // reached furthest, or that end of the scene would be lost
         let pending = best.or(last_small);
         if let Some((p, pnf)) = pending {
             if pnf > 0.08 && nf < 0.5 * pnf {
                 sel.push(p);
-                cov.mark(ori[p]);
+                cov.mark(p);
                 best = None;
                 last_small = None;
                 continue;
@@ -419,15 +532,15 @@ fn select_coverage(stats: &[FrameStat], ori: &[(f64, f64)], geom: FrameGeom, ste
         if nf > t {
             let pick = best.or(last_small).map(|c| c.0).unwrap_or(i);
             sel.push(pick);
-            cov.mark(ori[pick]);
+            cov.mark(pick);
             best = None;
             last_small = None;
             if pick != i {
-                let nf2 = cov.new_fraction(ori[i]);
+                let nf2 = cov.new_fraction(i);
                 if nf2 > t {
                     // still too far (fast move): keep this one as well
                     sel.push(i);
-                    cov.mark(ori[i]);
+                    cov.mark(i);
                 } else if nf2 >= 0.75 * t {
                     best = Some((i, nf2));
                 } else if nf2 > 0.02 {
@@ -444,22 +557,63 @@ fn select_coverage(stats: &[FrameStat], ori: &[(f64, f64)], geom: FrameGeom, ste
     }
     // whatever is left at the end of the video
     for c in [best, last_small].into_iter().flatten() {
-        if cov.new_fraction(ori[c.0]) > 0.05 {
+        if cov.new_fraction(c.0) > 0.05 {
             sel.push(c.0);
-            cov.mark(ori[c.0]);
+            cov.mark(c.0);
         }
+    }
+    // holes no single frame made worth taking (a corner of sky between
+    // rows…): add the frames that show most of what is still missing. Only
+    // holes count, not the scalloped edge of what the video saw.
+    let mut seen = vec![false; sphere.dirs.len()];
+    fps.iter().flatten().for_each(|&k| seen[k as usize] = true);
+    let near_edge = sphere.near_unseen(&seen, 3);
+    let sphere_area: f64 = sphere.area.iter().map(|&a| a as f64).sum();
+    for _ in 0..40 {
+        let gains: Vec<f64> = (0..n)
+            .into_par_iter()
+            .map(|i| fps[i].iter().filter(|&&k| !cov.covered[k as usize] && !near_edge[k as usize]).map(|&k| sphere.area[k as usize] as f64).sum())
+            .collect();
+        let top = gains.iter().copied().fold(0.0, f64::max);
+        // 0.02 % of the sphere: a 3° patch
+        if top < 0.0002 * sphere_area {
+            break;
+        }
+        // the sharpest of the frames that bring nearly as much
+        let pick = (0..n).filter(|&i| gains[i] >= 0.8 * top).fold(None, |b: Option<usize>, i| match b {
+            Some(b) if !sharper(i, b) => Some(b),
+            _ => Some(i),
+        });
+        let Some(p) = pick else { break };
+        sel.push(p);
+        cov.mark(p);
     }
     sel.sort_unstable();
     sel.dedup();
     sel
 }
 
-/// Decodes the selected frames at full resolution into `out_dir` (frame_0000.jpg…).
-pub fn extract(engine: &Engine, path: &Path, range: TimeRange, frames: &[usize], out_dir: &Path, ctx: &JobCtx) -> Result<Vec<PathBuf>> {
+/// Decodes the selected frames at full resolution into `out_dir`
+/// (frame_0000.jpg…): `frames` are frame numbers within the range, `times`
+/// their times when known (each frame is then reached by seeking, instead of
+/// decoding the whole video again).
+pub fn extract(engine: &Engine, path: &Path, range: TimeRange, frames: &[usize], times: Option<&[f64]>, fps: f64, out_dir: &Path, ctx: &JobCtx) -> Result<Vec<PathBuf>> {
     std::fs::create_dir_all(out_dir)?;
-    for e in std::fs::read_dir(out_dir)?.flatten() {
-        if e.file_name().to_string_lossy().starts_with("frame_") {
-            let _ = std::fs::remove_file(e.path());
+    let clear = || -> Result<()> {
+        for e in std::fs::read_dir(out_dir)?.flatten() {
+            if e.file_name().to_string_lossy().starts_with("frame_") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+        Ok(())
+    };
+    clear()?;
+    ctx.report("video", "Extraction des images…", 0.0);
+    if let Some(times) = times.filter(|t| t.len() == frames.len() && t.iter().all(|x| x.is_finite())) {
+        match extract_by_seeking(engine, path, range, times, fps, out_dir, ctx) {
+            Ok(out) => return Ok(out),
+            Err(e) if crate::job::is_cancelled(&e) => return Err(e),
+            Err(_) => clear()?,
         }
     }
     let expr: Vec<String> = frames.iter().map(|f| format!("eq(n,{f})")).collect();
@@ -471,8 +625,6 @@ pub fn extract(engine: &Engine, path: &Path, range: TimeRange, frames: &[usize],
     args.extend(["-an", "-sn", "-vf"].iter().map(|s| s.to_string()));
     args.push(format!("select='{}'", expr.join("+")));
     args.extend(["-fps_mode", "passthrough", "-q:v", "2", "-progress", "pipe:1", "frame_%04d.jpg"].iter().map(|s| s.to_string()));
-    let max = *frames.iter().max().unwrap_or(&1) as f32;
-    ctx.report("video", "Extraction des images…", 0.0);
     engine.run("ffmpeg", &args, out_dir, ctx, &mut |l| {
         // -progress reports the number of *output* frames; good enough as a hint
         if let Some(v) = l.strip_prefix("frame=") {
@@ -481,15 +633,65 @@ pub fn extract(engine: &Engine, path: &Path, range: TimeRange, frames: &[usize],
             }
         }
     })?;
-    let _ = max;
-    let mut out: Vec<PathBuf> = std::fs::read_dir(out_dir)?
+    let out = list_frames(out_dir)?;
+    if out.len() < 2 {
+        bail!("L'extraction des images de la vidéo a échoué.");
+    }
+    ctx.report("video", "Extraction des images…", 1.0);
+    Ok(out)
+}
+
+fn list_frames(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)?
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("frame_"))
         .collect();
     out.sort();
-    if out.len() < 2 {
-        bail!("L'extraction des images de la vidéo a échoué.");
+    Ok(out)
+}
+
+/// One ffmpeg per frame, a few at a time: each seeks to the key frame before
+/// the wanted time and decodes from there (a second of video at most).
+fn extract_by_seeking(engine: &Engine, path: &Path, range: TimeRange, times: &[f64], fps: f64, out_dir: &Path, ctx: &JobCtx) -> Result<Vec<PathBuf>> {
+    let start = range.start.unwrap_or(0.0).max(0.0);
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build()?;
+    pool.install(|| {
+        times.par_iter().enumerate().try_for_each(|(k, &t)| -> Result<()> {
+            ctx.check()?;
+            // a quarter frame early: the first frame at or after that time is the one
+            let at = (start + t - 0.25 / fps.max(1.0)).max(0.0);
+            let name = format!("frame_{k:04}.jpg");
+            let args: Vec<String> = vec![
+                "-hide_banner".into(),
+                "-loglevel".into(),
+                "error".into(),
+                "-ss".into(),
+                format!("{at:.4}"),
+                "-i".into(),
+                path.to_string_lossy().into_owned(),
+                "-an".into(),
+                "-sn".into(),
+                "-frames:v".into(),
+                "1".into(),
+                "-q:v".into(),
+                "2".into(),
+                "-y".into(),
+                name.clone(),
+            ];
+            engine.run("ffmpeg", &args, out_dir, ctx, &mut |_| {})?;
+            if !out_dir.join(&name).is_file() {
+                bail!("image {k} non extraite");
+            }
+            let d = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            ctx.report("video", "Extraction des images…", d as f32 / times.len() as f32);
+            Ok(())
+        })
+    })?;
+    let out = list_frames(out_dir)?;
+    if out.len() != times.len() {
+        bail!("extraction incomplète");
     }
     ctx.report("video", "Extraction des images…", 1.0);
     Ok(out)
@@ -542,101 +744,6 @@ fn laplacian_variance(g: &[u8], w: usize, h: usize) -> f32 {
     (s2 / n - m * m) as f32
 }
 
-struct PhaseCorrelator {
-    w: usize,
-    h: usize,
-    window: Vec<f32>,
-    row_f: Arc<dyn Fft<f32>>,
-    col_f: Arc<dyn Fft<f32>>,
-    row_i: Arc<dyn Fft<f32>>,
-    col_i: Arc<dyn Fft<f32>>,
-}
-
-impl PhaseCorrelator {
-    fn new(w: usize, h: usize) -> Self {
-        let mut p = FftPlanner::<f32>::new();
-        let hann = |i: usize, n: usize| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (n - 1) as f32).cos();
-        let mut window = vec![0f32; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                window[y * w + x] = hann(x, w) * hann(y, h);
-            }
-        }
-        PhaseCorrelator { w, h, window, row_f: p.plan_fft_forward(w), col_f: p.plan_fft_forward(h), row_i: p.plan_fft_inverse(w), col_i: p.plan_fft_inverse(h) }
-    }
-
-    fn transpose(src: &[Complex32], w: usize, h: usize) -> Vec<Complex32> {
-        let mut dst = vec![Complex32::default(); w * h];
-        for y in 0..h {
-            for x in 0..w {
-                dst[x * h + y] = src[y * w + x];
-            }
-        }
-        dst
-    }
-
-    /// 2-D spectrum, stored column-major (transposed).
-    fn spectrum(&self, g: &[u8]) -> Vec<Complex32> {
-        let mean = g.iter().map(|&v| v as f32).sum::<f32>() / g.len() as f32;
-        let mut buf: Vec<Complex32> = g.iter().zip(&self.window).map(|(&v, &w)| Complex32::new((v as f32 - mean) * w, 0.0)).collect();
-        self.row_f.process(&mut buf);
-        let mut t = Self::transpose(&buf, self.w, self.h);
-        self.col_f.process(&mut t);
-        t
-    }
-
-    /// Translation between two frames (pixels) and the correlation peak height.
-    fn correlate(&self, a: &[Complex32], b: &[Complex32]) -> (f32, f32, f32) {
-        let (w, h) = (self.w, self.h);
-        let mut r: Vec<Complex32> = a
-            .iter()
-            .zip(b)
-            .map(|(x, y)| {
-                let c = x * y.conj();
-                let m = c.norm();
-                if m > 1e-9 {
-                    c / m
-                } else {
-                    Complex32::default()
-                }
-            })
-            .collect();
-        self.col_i.process(&mut r);
-        let mut s = Self::transpose(&r, h, w);
-        self.row_i.process(&mut s);
-        let n = (w * h) as f32;
-        let (mut best, mut bi) = (f32::MIN, 0usize);
-        for (i, v) in s.iter().enumerate() {
-            if v.re > best {
-                best = v.re;
-                bi = i;
-            }
-        }
-        let (px, py) = (bi % w, bi / w);
-        let at = |x: isize, y: isize| s[(y.rem_euclid(h as isize) as usize) * w + x.rem_euclid(w as isize) as usize].re;
-        let sub = |l: f32, c: f32, r: f32| {
-            let d = l - 2.0 * c + r;
-            if d.abs() > 1e-9 {
-                (0.5 * (l - r) / d).clamp(-0.5, 0.5)
-            } else {
-                0.0
-            }
-        };
-        let (pxi, pyi) = (px as isize, py as isize);
-        let fx = sub(at(pxi - 1, pyi), best, at(pxi + 1, pyi));
-        let fy = sub(at(pxi, pyi - 1), best, at(pxi, pyi + 1));
-        let mut dx = px as f32 + fx;
-        let mut dy = py as f32 + fy;
-        if dx > w as f32 / 2.0 {
-            dx -= w as f32;
-        }
-        if dy > h as f32 / 2.0 {
-            dy -= h as f32;
-        }
-        (dx, dy, best / n)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -651,74 +758,105 @@ mod tests {
         assert_eq!(i.codec, "hevc");
     }
 
-    #[test]
-    fn phase_correlation_finds_shift() {
-        let (w, h) = (64usize, 48usize);
-        let img = |ox: i32, oy: i32| -> Vec<u8> {
-            (0..w * h)
-                .map(|i| {
-                    let (x, y) = ((i % w) as i32 + ox, (i / w) as i32 + oy);
-                    (((x * 7919 + y * 104729) ^ (x * y)).rem_euclid(251)) as u8
-                })
-                .collect()
-        };
-        let pc = PhaseCorrelator::new(w, h);
-        let (dx, dy, c) = pc.correlate(&pc.spectrum(&img(0, 0)), &pc.spectrum(&img(5, -3)));
-        assert!((dx.abs() - 5.0).abs() < 0.6 && (dy.abs() - 3.0).abs() < 0.6, "{dx} {dy}");
-        assert!(c > 0.1);
+    fn lens() -> Lens {
+        Lens::new(false, 65.0, 256.0, 144.0)
     }
 
-    fn geom() -> FrameGeom {
-        FrameGeom::new(&VideoInfo { duration: 0.0, width: 1280, height: 720, fps: 30.0, rotation: 0, codec: String::new() }, 65.0, false)
+    /// A video following `path` (yaw, pitch, roll in degrees).
+    fn sweep(path: &[(f64, f64, f64)], lens: Lens) -> Motion {
+        let cams: Vec<M3> = path.iter().map(|&(y, p, r)| rot::from_hugin(y, p, r)).collect();
+        let frames = (0..cams.len())
+            .map(|i| FrameStat {
+                index: i,
+                time: i as f64 / 30.0,
+                cam: cams[i],
+                sharpness: 100.0 + (i % 7) as f32,
+                confidence: 1.0,
+                speed: if i == 0 { 0.0 } else { (rot::angle_between(&cams[i], &cams[i - 1]) * lens.f / lens.w) as f32 },
+            })
+            .collect();
+        Motion { frames, hfov: lens.hfov(), hfov_measured: false, lens }
     }
 
-    fn sweep(path: &[(f32, f32)]) -> Vec<FrameStat> {
-        path.iter().enumerate().map(|(i, &(x, y))| FrameStat { x, y, sharpness: 100.0 + (i % 7) as f32, confidence: 1.0 }).collect()
+    fn yaw(m: &Motion, i: usize) -> f64 {
+        m.hugin(i)[0]
     }
 
     #[test]
     fn steady_pan_keeps_regular_frames() {
-        let path: Vec<(f32, f32)> = (0..200).map(|i| (i as f32 * 0.02, 0.0)).collect();
-        let stats = sweep(&path);
-        let sel = select(&stats, SelectOptions::default(), geom()).unwrap();
-        assert!(sel.len() >= 9 && sel.len() <= 14, "{sel:?}");
+        let path: Vec<(f64, f64, f64)> = (0..200).map(|i| (i as f64 * 1.2, 0.0, 0.0)).collect();
+        let m = sweep(&path, lens());
+        let sel = select(&m, SelectOptions::default()).unwrap();
+        assert!(sel.len() >= 8 && sel.len() <= 14, "{sel:?}");
         assert!(*sel.last().unwrap() >= 185, "end not covered: {sel:?}");
-        let few = select(&stats, SelectOptions { step: 0.4, max_frames: 5 }, geom()).unwrap();
+        let few = select(&m, SelectOptions { step: 0.4, max_frames: 5 }).unwrap();
         // fewer frames, but never so few that neighbours stop overlapping
         assert!(few.len() < sel.len() && few.len() <= 8, "{few:?}");
     }
 
     #[test]
     fn going_back_adds_no_duplicates() {
-        // right 2 widths, back to the start, then 1 width further left
-        let mut path: Vec<(f32, f32)> = (0..100).map(|i| (i as f32 * 0.02, 0.0)).collect();
-        path.extend((0..150).map(|i| (2.0 - i as f32 * 0.02, 0.0)));
-        let stats = sweep(&path);
-        let sel = select(&stats, SelectOptions::default(), geom()).unwrap();
-        let back: Vec<usize> = sel.iter().copied().filter(|&i| i >= 100 && stats[i].x > 0.0).collect();
+        // right 120°, back to the start, then 60° further left
+        let mut path: Vec<(f64, f64, f64)> = (0..100).map(|i| (i as f64 * 1.2, 0.0, 0.0)).collect();
+        path.extend((0..150).map(|i| (120.0 - i as f64 * 1.2, 0.0, 0.0)));
+        let m = sweep(&path, lens());
+        let sel = select(&m, SelectOptions::default()).unwrap();
+        let back: Vec<usize> = sel.iter().copied().filter(|&i| i >= 100 && yaw(&m, i) > 0.0).collect();
         assert!(back.len() <= 1, "duplicates on the way back: {back:?}");
-        assert!(sel.iter().any(|&i| stats[i].x < -0.8), "left end missing: {sel:?}");
-        assert!(sel.iter().any(|&i| stats[i].x > 1.85), "right end (where the camera turned back) missing: {sel:?}");
+        assert!(sel.iter().any(|&i| yaw(&m, i) < -45.0), "left end missing: {sel:?}");
+        assert!(sel.iter().any(|&i| yaw(&m, i) > 110.0), "right end (where the camera turned back) missing: {sel:?}");
     }
 
     #[test]
     fn quick_swing_is_flagged() {
-        let mut path: Vec<(f32, f32)> = (0..60).map(|i| (i as f32 * 0.02, 0.0)).collect();
-        path.extend((1..10).map(|i| (1.2 + i as f32 * 0.12, 0.0)));
-        path.extend((1..60).map(|i| (2.28 + i as f32 * 0.02, 0.0)));
-        let b = motion_blurred(&sweep(&path));
+        let mut path: Vec<(f64, f64, f64)> = (0..60).map(|i| (i as f64 * 1.2, 0.0, 0.0)).collect();
+        path.extend((1..10).map(|i| (72.0 + i as f64 * 7.0, 0.0, 0.0)));
+        path.extend((1..60).map(|i| (135.0 + i as f64 * 1.2, 0.0, 0.0)));
+        let b = motion_blurred(&sweep(&path, lens()).frames);
         assert!(b[60..68].iter().all(|&x| x) && !b[10] && !b[100], "{b:?}");
     }
 
     #[test]
     fn rows_are_both_covered() {
-        // horizon row to the right, tilt up one height, row back to the left
-        let mut path: Vec<(f32, f32)> = (0..100).map(|i| (i as f32 * 0.025, 0.0)).collect();
-        path.extend((0..30).map(|i| (2.5, i as f32 * 0.03)));
-        path.extend((0..100).map(|i| (2.5 - i as f32 * 0.025 * 0.8, 0.9)));
-        let stats = sweep(&path);
-        let sel = select(&stats, SelectOptions::default(), geom()).unwrap();
-        let upper = sel.iter().filter(|&&i| stats[i].y > 0.5).count();
+        // horizon row to the right, tilt up, row back to the left
+        let mut path: Vec<(f64, f64, f64)> = (0..100).map(|i| (i as f64 * 1.5, 0.0, 0.0)).collect();
+        path.extend((0..30).map(|i| (150.0, i as f64 * 1.2, 0.0)));
+        path.extend((0..100).map(|i| (150.0 - i as f64 * 1.2, 36.0, 0.0)));
+        let m = sweep(&path, lens());
+        let sel = select(&m, SelectOptions::default()).unwrap();
+        let upper = sel.iter().filter(|&&i| m.hugin(i)[1] > 20.0).count();
         assert!(upper >= 5, "upper row under-sampled: {sel:?}");
+    }
+
+    /// Share of what the whole video saw that the selected frames show.
+    fn coverage_of(m: &Motion, sel: &[usize]) -> f64 {
+        let sphere = Sphere::new();
+        let fps = sphere.footprints(&m.cams(), &m.lens);
+        let mut all = Coverage::new(&sphere, &fps);
+        (0..m.frames.len()).for_each(|i| all.mark(i));
+        let mut some = Coverage::new(&sphere, &fps);
+        sel.iter().for_each(|&i| some.mark(i));
+        let area = |c: &Coverage| (0..sphere.dirs.len()).filter(|&k| c.covered[k]).map(|k| sphere.area[k] as f64).sum::<f64>();
+        area(&some) / area(&all)
+    }
+
+    #[test]
+    fn whole_sphere_from_a_drone_spin() {
+        // straight down, spinning while tilting up to the sky (camera rolls a bit)
+        let lens = Lens::new(false, 95.0, 256.0, 192.0);
+        let path: Vec<(f64, f64, f64)> = (0..900)
+            .map(|i| {
+                let t = i as f64 / 899.0;
+                (t * 1100.0, -90.0 + t * 180.0, (t * 20.0).sin() * 8.0)
+            })
+            .collect();
+        let m = sweep(&path, lens);
+        let sel = select(&m, SelectOptions::default()).unwrap();
+        let cov = coverage_of(&m, &sel);
+        assert!(cov > 0.995, "{cov:.3} with {} frames", sel.len());
+        assert!(missed_view(&m, &sel) < 0.0005);
+        assert!(sel.len() >= 12 && sel.len() <= 60, "{}", sel.len());
+        // the sky and the ground are both there
+        assert!(sel.iter().any(|&i| m.hugin(i)[1] > 70.0) && sel.iter().any(|&i| m.hugin(i)[1] < -70.0));
     }
 }

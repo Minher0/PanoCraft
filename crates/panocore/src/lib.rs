@@ -9,6 +9,8 @@ pub mod imageops;
 pub mod job;
 pub mod pto;
 pub mod render;
+pub mod rot;
+pub mod motion;
 pub mod video;
 pub mod crop;
 pub mod fill;

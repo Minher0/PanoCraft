@@ -14,9 +14,9 @@
     { id: "fisheye", label: "Fisheye", lens: "fisheye", hfov: null, hint: "Objectif fisheye ou caméra d'action" },
   ];
   const videoPresets: Preset[] = [
-    { id: "phone", label: "Smartphone", lens: "rectilinear", hfov: null, hint: "Caméra principale (≈ 65°)" },
-    { id: "wide", label: "Ultra grand-angle", lens: "rectilinear", hfov: 100, hint: "Objectif 0,5×" },
-    { id: "action", label: "Caméra d'action", lens: "fisheye", hfov: 120, hint: "GoPro, DJI… en mode large" },
+    { id: "auto", label: "Automatique", lens: "rectilinear", hfov: null, hint: "Champ de vision mesuré dans la vidéo (smartphone, drone…)" },
+    { id: "wide", label: "Ultra grand-angle", lens: "rectilinear", hfov: 100, hint: "Objectif 0,5× des smartphones" },
+    { id: "action", label: "Caméra d'action", lens: "fisheye", hfov: 120, hint: "GoPro, Insta360… en mode large (fisheye)" },
   ];
   const presets = $derived(isVideo ? videoPresets : photoPresets);
   let presetId = $state("");

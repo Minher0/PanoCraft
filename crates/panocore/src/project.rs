@@ -18,7 +18,8 @@ use crate::imageops;
 use crate::job::JobCtx;
 use crate::pto::{CropLrtb, Pto};
 use crate::render::{self, Blender, RenderJob};
-use crate::video::{self, FrameGeom, SelectOptions, TimeRange, VideoInfo};
+use crate::motion::Lens;
+use crate::video::{self, SelectOptions, TimeRange, VideoInfo};
 use anyhow::{anyhow, bail, Context, Result};
 use image::{DynamicImage, RgbaImage};
 use rayon::prelude::*;
@@ -240,20 +241,22 @@ pub struct Project {
     pub info: Option<PanoInfo>,
     /// Connectivity found by the alignment (kept across view changes).
     align_info: Option<PanoInfo>,
-    /// Video: camera orientation (yaw, pitch) estimated for each extracted frame.
-    initial: Option<Vec<(f64, f64)>>,
+    /// Video: camera orientation (Hugin's yaw, pitch, roll) estimated for each extracted frame.
+    initial: Option<Vec<[f64; 3]>>,
+    /// Video: field of view of the frames (measured or assumed) and camera
+    /// model of the motion analysis.
+    video_lens: Option<(f64, Lens)>,
+    /// Video: time (s) and tracking segment of each extracted frame.
+    frame_times: Option<(Vec<f64>, Vec<usize>)>,
     /// Video: extracted frames taken during a quick swing (motion blur).
     blurred: Option<Vec<bool>>,
     revision: AtomicUsize,
 }
 
-/// Horizontal field of view assumed for a video (no EXIF in videos).
-fn video_hfov(settings: &StitchSettings, info: &VideoInfo) -> f64 {
-    let long_side = settings.hfov.unwrap_or(match settings.lens {
-        LensType::Rectilinear => video::PHONE_VIDEO_HFOV,
-        LensType::Fisheye => 120.0,
-    });
-    video::hfov_for(info, long_side)
+/// Horizontal field of view chosen for a video (no EXIF in videos): None to
+/// measure it from the motion.
+fn video_hfov(settings: &StitchSettings, info: &VideoInfo) -> Option<f64> {
+    settings.hfov.map(|long_side| video::hfov_for(info, long_side))
 }
 
 impl Project {
@@ -281,7 +284,7 @@ impl Project {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         let dir = work_root().join(format!("p{stamp}-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).with_context(|| format!("création de {}", dir.display()))?;
-        Ok(Project { dir, source, images: vec![], proxies: vec![], aligned: None, view: View::default(), current: None, info: None, align_info: None, initial: None, blurred: None, revision: AtomicUsize::new(0) })
+        Ok(Project { dir, source, images: vec![], proxies: vec![], aligned: None, view: View::default(), current: None, info: None, align_info: None, initial: None, video_lens: None, frame_times: None, blurred: None, revision: AtomicUsize::new(0) })
     }
 
     fn rev(&self) -> usize {
@@ -313,15 +316,28 @@ impl Project {
                     .collect::<Result<Vec<_>>>()?
             }
             Source::Video { file, info } => {
-                let stats = video::analyze(engine, file, info, settings.range, &ctx.sub(0.0, 0.6))?;
-                let geom = FrameGeom::new(info, video_hfov(settings, info), settings.lens == LensType::Fisheye);
-                let sel = video::select(&stats, SelectOptions { step: settings.video_step, max_frames: settings.max_frames }, geom)?;
-                let ori = video::orientations(&stats, geom);
-                let frames = video::extract(engine, file, settings.range, &sel, &src_dir, &ctx.sub(0.6, 0.9))?;
+                let fisheye = settings.lens == LensType::Fisheye;
+                let motion = video::analyze(engine, file, info, settings.range, fisheye, video_hfov(settings, info), &ctx.sub(0.0, 0.6))?;
+                let sel = video::select(&motion, SelectOptions { step: settings.video_step, max_frames: settings.max_frames })?;
+                let index: Vec<usize> = sel.iter().map(|&i| motion.frames[i].index).collect();
+                let times: Vec<f64> = sel.iter().map(|&i| motion.frames[i].time).collect();
+                let frames = video::extract(engine, file, settings.range, &index, Some(&times), info.fps, &src_dir, &ctx.sub(0.6, 0.9))?;
                 // frames come out in index order, like `sel`
-                self.initial = (frames.len() == sel.len()).then(|| sel.iter().map(|&i| ori[i]).collect());
-                let blur = video::motion_blurred(&stats);
+                self.initial = (frames.len() == sel.len()).then(|| sel.iter().map(|&i| motion.hugin(i)).collect());
+                let blur = video::motion_blurred(&motion.frames);
                 self.blurred = (frames.len() == sel.len()).then(|| sel.iter().map(|&i| blur[i]).collect());
+                self.video_lens = Some((motion.hfov, motion.lens));
+                // a new tracking segment wherever the tracking was lost between two kept frames
+                let mut segments = Vec::with_capacity(sel.len());
+                let mut seg = 0;
+                for (k, &i) in sel.iter().enumerate() {
+                    if k > 0 && motion.frames[sel[k - 1] + 1..=i].iter().any(|f| f.confidence == 0.0) {
+                        seg += 1;
+                    }
+                    segments.push(seg);
+                }
+                let t: Vec<f64> = sel.iter().map(|&i| { let f = &motion.frames[i]; if f.time.is_finite() { f.time } else { f.index as f64 / info.fps.max(1.0) } }).collect();
+                self.frame_times = (frames.len() == sel.len()).then_some((t, segments));
                 frames
             }
         };
@@ -352,21 +368,23 @@ impl Project {
         }
         let (sequential, hfov) = match &self.source {
             Source::Photos { .. } => (false, settings.hfov),
-            Source::Video { info, .. } => (true, Some(video_hfov(settings, info))),
+            Source::Video { info, .. } => (true, self.video_lens.map(|l| l.0).or_else(|| video_hfov(settings, info)).or(Some(video::hfov_for(info, video::PHONE_VIDEO_HFOV)))),
         };
         let initial = if sequential { self.initial.clone() } else { None };
         let unreliable: Vec<usize> = match (&self.blurred, sequential) {
             (Some(b), true) => (0..b.len()).filter(|&i| b[i]).collect(),
             _ => vec![],
         };
-        let opts = AlignOptions { sequential, lens: settings.lens, hfov, celeste: true, initial, unreliable };
+        let (times, segments) = if sequential { self.frame_times.clone().unwrap_or_default() } else { Default::default() };
+        let opts = AlignOptions { sequential, lens: settings.lens, hfov, celeste: true, initial, unreliable, times, segments };
         let (pto, mut info) = align::align(engine, &self.dir.join("align"), &self.images, &opts, ctx)?;
         // video: blurred frames already shown by sharp ones are not rendered
-        if let (Source::Video { info: vinfo, .. }, Some(blur)) = (&self.source, &self.blurred) {
+        if let (Some((_, lens)), Some(blur)) = (&self.video_lens, &self.blurred) {
             let aligned = Pto::load(&pto)?;
-            let ori: Vec<(f64, f64)> = (0..aligned.image_count()).map(|i| (aligned.image_f64(i, "y").unwrap_or(0.0), aligned.image_f64(i, "p").unwrap_or(0.0))).collect();
-            let geom = FrameGeom::new(vinfo, video_hfov(settings, vinfo), settings.lens == LensType::Fisheye);
-            let skip = video::redundant_blurry(&ori, blur, geom);
+            let cams: Vec<crate::rot::M3> = (0..aligned.image_count())
+                .map(|i| crate::rot::from_hugin(aligned.image_f64(i, "y").unwrap_or(0.0), aligned.image_f64(i, "p").unwrap_or(0.0), aligned.image_f64(i, "r").unwrap_or(0.0)))
+                .collect();
+            let skip = video::redundant_blurry(&cams, blur, lens);
             if skip.len() < info.used_images.len() {
                 info.used_images.retain(|i| !skip.contains(i));
             }

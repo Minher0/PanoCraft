@@ -1,7 +1,7 @@
 //! `panocraft-cli stitch photos/*.jpg -o pano.jpg` — the whole PanoCraft
 //! pipeline without the UI.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use panocore::crop::NRect;
 use panocore::engine::Engine;
 use panocore::export::Format;
@@ -15,6 +15,8 @@ use std::time::Instant;
 const USAGE: &str = "Usage:
   panocraft-cli stitch <photos…|video> -o <sortie.jpg|png|tif> [options]
   panocraft-cli check
+  panocraft-cli analyze <vidéo> [--hfov 65] [--frames 0,120,…]
+                        mouvement de la caméra et images retenues (diagnostic)
 
 Options de stitch :
   --projection auto|rectilinear|cylindrical|spherical|panini|mercator|fisheye|little_planet
@@ -23,9 +25,9 @@ Options de stitch :
   --fill none|fast|ai   complétion des zones vides (défaut : none)
   --scale 0.5           taille de sortie (1 = 100 %)
   --quality 92          qualité JPEG
-  --lens rectilinear|fisheye   --hfov 65
+  --lens rectilinear|fisheye   --hfov 65   (vidéo : mesuré si absent)
   --start 1.5 --end 8   (vidéo) plage en secondes
-  --step 0.4            (vidéo) déplacement entre images, en fraction d'image
+  --step 0.4            (vidéo) part de vue nouvelle exigée de chaque image retenue
   --preview out.png     enregistre aussi l'aperçu rapide
   --keep                conserve le dossier de travail";
 
@@ -51,14 +53,29 @@ fn run() -> Result<()> {
             // camera motion and frame selection of a video (debugging aid)
             let path = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("analyze <vidéo>"))?);
             let info = panocore::video::probe(&engine, &path)?;
-            let stats = panocore::video::analyze(&engine, &path, &info, Default::default(), &JobCtx::silent())?;
-            let geom = panocore::video::FrameGeom::new(&info, panocore::video::hfov_for(&info, panocore::video::PHONE_VIDEO_HFOV), false);
-            let sel = panocore::video::select(&stats, Default::default(), geom)?;
-            let ori = panocore::video::orientations(&stats, geom);
-            let blur = panocore::video::motion_blurred(&stats);
-            println!("{} images analysées, {} retenues, déplacement total {:.2} largeurs", stats.len(), sel.len(), panocore::video::travel(&stats));
-            for &i in &sel {
-                println!("image {i:5}  lacet {:7.1}°  tangage {:6.1}°  netteté {:8.1}{}", ori[i].0, ori[i].1, stats[i].sharpness, if blur[i] { "  (bougé)" } else { "" });
+            let fov = args.iter().position(|a| a == "--hfov").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<f64>().ok());
+            let m = panocore::video::analyze(&engine, &path, &info, Default::default(), false, fov.map(|f| panocore::video::hfov_for(&info, f)), &JobCtx::silent())?;
+            let sel = panocore::video::select(&m, Default::default())?;
+            let blur = panocore::video::motion_blurred(&m.frames);
+            let lost = m.frames.iter().filter(|f| f.confidence == 0.0).count();
+            println!(
+                "{} images analysées, {} retenues, déplacement total {:.2} largeurs, champ horizontal {:.1}° ({}), suivi perdu sur {} images",
+                m.frames.len(),
+                sel.len(),
+                panocore::video::travel(&m.frames),
+                m.hfov,
+                if m.hfov_measured { "mesuré" } else { "supposé" },
+                lost
+            );
+            // --frames 0,360,…: orientation of given frames instead of the selection
+            let listed: Option<Vec<usize>> = args.iter().position(|a| a == "--frames").and_then(|i| args.get(i + 1)).map(|v| {
+                v.split(',').filter_map(|x| x.trim().parse::<usize>().ok()).filter_map(|f| m.frames.iter().position(|fr| fr.index >= f)).collect()
+            });
+            println!("vue manquée par la sélection : {:.2} % de la sphère", 100.0 * panocore::video::missed_view(&m, &sel));
+            for &i in listed.as_ref().unwrap_or(&sel) {
+                let [y, p, r] = m.hugin(i);
+                let f = &m.frames[i];
+                println!("image {:5}  lacet {y:7.1}°  tangage {p:6.1}°  roulis {r:6.1}°  netteté {:8.1}  fiabilité {:.2}{}", f.index, f.sharpness, f.confidence, if blur[i] { "  (bougé)" } else { "" });
             }
             Ok(())
         }

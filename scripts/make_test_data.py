@@ -149,7 +149,13 @@ HARD_VIDEOS = {
     "rows": [(0, -90, 0), (5, 90, 0), (6, 90, 35), (11, -90, 35), (12.5, -90, -30), (14, 0, -30)],
     # irregular speed with a whip pan (motion blur) and a pause
     "jerky": [(0, 0, 0), (2, 40, 1), (2.5, 130, -1), (4.5, 180, 2), (5.5, 180, 2), (7, 230, 0)],
+    # drone: camera straight down, spinning while it tilts up to the sky
+    "drone": [(0, 0, -88), (5, 330, -50), (9, 570, -12), (13, 840, 28), (17, 1080, 80)],
 }
+# frame size and horizontal field of view (default: 960×540, 65°)
+HARD_LENS = {"drone": (800, 600, 95.0)}
+# the whole sphere is expected
+HARD_SPHERE = {"drone"}
 
 
 def keyframe(kf, t):
@@ -163,10 +169,11 @@ def keyframe(kf, t):
 def make_hard_videos(scene, out):
     """Irregular sweeps + the angular extent they cover (hard.json)."""
     os.makedirs(os.path.join(out, "video"), exist_ok=True)
-    vw, vh, vfov, fps = 960, 540, 65.0, 30
-    v_vfov = math.degrees(2 * math.atan(math.tan(math.radians(vfov) / 2) * vh / vw))
+    fps = 30
     expected = {}
     for name, kf in HARD_VIDEOS.items():
+        vw, vh, vfov = HARD_LENS.get(name, (960, 540, 65.0))
+        v_vfov = math.degrees(2 * math.atan(math.tan(math.radians(vfov) / 2) * vh / vw))
         n = int(kf[-1][0] * fps)
         cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{vw}x{vh}", "-r", str(fps), "-i", "-",
                *video_codec_args(), os.path.join(out, "video", f"{name}.mp4")]
@@ -176,8 +183,8 @@ def make_hard_videos(scene, out):
             t = k / fps
             y, p = keyframe(kf, t)
             y2, p2 = keyframe(kf, t + 0.5 / fps)
-            r = 0.8 * math.sin(k / 11.0)
-            if abs(y2 - y) > 1.5:  # fast: motion blur over the shutter time
+            r = (5.0 if name in HARD_SPHERE else 0.8) * math.sin(k / 11.0)
+            if abs(y2 - y) > 1.5 and name not in HARD_SPHERE:  # fast: motion blur over the shutter time
                 img = np.mean([render_view(scene, y + (y2 - y) * s, p + (p2 - p) * s, r, vfov, vw, vh).astype(np.float32) for s in (0, 0.5, 1)], axis=0).astype(np.uint8)
             else:
                 img = render_view(scene, y, p + 1.2 * math.sin(k / 7.0), r, vfov, vw, vh)
@@ -187,8 +194,9 @@ def make_hard_videos(scene, out):
         proc.stdin.close()
         proc.wait()
         expected[name] = {
-            "hfov": round(max(yaws) - min(yaws) + vfov, 1),
-            "vfov": round(max(pitches) - min(pitches) + v_vfov, 1),
+            "hfov": round(min(360.0, max(yaws) - min(yaws) + vfov), 1),
+            "vfov": round(min(180.0, max(pitches) - min(pitches) + v_vfov), 1),
+            "sphere": name in HARD_SPHERE,
         }
         print(f"   video/{name}.mp4  ~{expected[name]['hfov']}° × {expected[name]['vfov']}°")
     with open(os.path.join(out, "video", "hard.json"), "w") as f:
