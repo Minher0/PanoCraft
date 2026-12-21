@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 256" width="880" height="256" role="img" aria-labelledby="title">
+  <title id="title">PanoCraft — Déroulé (lockup, live text: exploration only)</title>
+  <g transform="translate(16 32) scale(0.75)">
+  <path fill="#111" fill-rule="evenodd" d="M160.5 160 A72 72 0 1 0 96 200 H212.0 A20.0 20.0 0 0 0 212.0 160 Z M64 128 A32 32 0 1 0 128 128 A32 32 0 1 0 64 128 Z"/>
+  </g>
+  <text x="248" y="168" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="112" font-weight="600" letter-spacing="-2" fill="#111">PanoCraft</text>
+</svg>
