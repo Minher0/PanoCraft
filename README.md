@@ -14,7 +14,10 @@ Le moteur d'assemblage est [Hugin](https://hugin.sourceforge.io/), piloté autom
 - **360° et sphères.** Détection automatique du tour complet, fusion sans raccord gauche/droite, export équirectangulaire avec métadonnées *Photo Sphere* (GPano) reconnues par Google Photos et Facebook.
 - **Projections simples :** Auto, Plane, Cylindrique, Sphérique, Panini, Mercator, Petite planète. Il suffit de glisser l'image pour la réorienter.
 - **Recadrage automatique** (plus grand rectangle sans vide) ou cadre libre.
-- **Compléter les bords** façon ICE : IA **LaMa** sur GPU via DirectML, ou mode rapide. Les zénith et nadir des sphères sont traités à part.
+- **Remplir les zones vides :** bords et trous au milieu de l'image, par IA (**LaMa**, sur carte graphique via DirectML, sinon sur processeur) ou en mode rapide. Les trous isolés sont refaits à leur vraie résolution ; les zénith et nadir des sphères sont traités à part.
+- **Onglets.** Plusieurs panoramas ouverts à la fois ; on peut en préparer un pendant qu'un autre s'assemble.
+- **Projets `.panocraft`.** Tout est dans un seul fichier : images, assemblage, réglages. Il s'ouvre d'un double-clic, sans rien recalculer.
+- **Progression détaillée :** étapes, nombre d'images traitées, temps écoulé et restant.
 - **Export** JPEG, PNG, TIFF 16 bits, en pleine résolution ou réduit. Bouton « Projet Hugin… » pour les retouches expertes.
 
 ## Utilisation
@@ -22,8 +25,17 @@ Le moteur d'assemblage est [Hugin](https://hugin.sourceforge.io/), piloté autom
 1. Glissez des photos, une vidéo ou un dossier dans la fenêtre.
 2. Vidéo : choisissez éventuellement le début et la fin. Cliquez **Assembler le panorama**.
 3. **Projection** : choisissez une projection, glissez l'image pour la recentrer ou la redresser.
-4. **Recadrage** : *Sans vide* ou *Tout le contenu*, puis activez **Compléter les bords vides**.
+4. **Recadrage** : *Sans vide*, *Trous remplis* (s'il y a des trous au milieu de l'image) ou *Tout le contenu*, avec **Remplir les zones vides**.
 5. **Exporter…**
+6. **Enregistrer** garde le projet pour plus tard. PanoCraft le propose aussi à la fermeture.
+
+| Raccourci | Action |
+|---|---|
+| Ctrl+T / Ctrl+W | nouvel onglet / fermer l'onglet |
+| Ctrl+Tab | onglet suivant |
+| Ctrl+O | ouvrir un projet |
+| Ctrl+S / Ctrl+Maj+S | enregistrer / enregistrer sous |
+| Échap | annuler le calcul en cours |
 
 Conseils de prise de vue :
 
@@ -50,6 +62,8 @@ crates/panocore/  Cœur Rust, testable sans interface ─┘
    exposure.rs   harmonisation des couleurs entre les images d'une vidéo
    render.rs     nona + enblend (export)
    mend.rs       réparation des trous laissés par enblend
+   sphere.rs     panorama fusionné gardé en sphère : changements de vue rapides
+   file.rs       projets .panocraft (archive ZIP)
    blend.rs      fusion rapide de l'aperçu (verdandi en secours)
    project.rs    orchestration : sources → alignement → vue → aperçu → export
    crop.rs       recadrage automatique

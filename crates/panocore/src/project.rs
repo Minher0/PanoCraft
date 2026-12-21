@@ -502,12 +502,23 @@ impl Project {
             pto.set_crop(None);
             pto.save(&out)?;
             let snapped = if view.projection == Projection::LittlePlanet { out } else { align::snap_360(engine, &dir, &out, ctx)? };
-            // a rectilinear view of a wide scene can explode: cap it
+            // flat views of a wide scene stretch without limit towards the edges: cap them
             let mut pto = Pto::load(&snapped)?;
-            if pto.projection() == proj::RECTILINEAR && pto.hfov() > 140.0 {
+            let widest = match pto.projection() {
+                proj::RECTILINEAR => Some((140.0, 140)),
+                proj::PANINI => Some((220.0, 200)),
+                _ => None,
+            };
+            if let Some((_, cap)) = widest.filter(|w| pto.hfov() > w.0) {
                 let capped = dir.join(format!("view_{r}_cap.pto"));
-                engine.run("pano_modify", &["--fov=140".to_string(), "--canvas=AUTO".into(), "-o".into(), capped.to_string_lossy().into_owned(), snapped.to_string_lossy().into_owned()], &dir, ctx, &mut |_| {})?;
+                engine.run("pano_modify", &[format!("--fov={cap}"), "--canvas=AUTO".into(), "-o".into(), capped.to_string_lossy().into_owned(), snapped.to_string_lossy().into_owned()], &dir, ctx, &mut |_| {})?;
                 pto = Pto::load(&capped)?;
+            }
+            if view.projection == Projection::LittlePlanet {
+                // round: as tall as wide, whatever the shape of the panorama;
+                // at that size the horizon is as sharp as in the full panorama
+                let side = pto.canvas().0.min(8192);
+                pto.set_canvas(side, side);
             }
             // keep outputs reasonable (huge canvases come from extreme projections)
             align::cap_canvas(&mut pto, align::MAX_CANVAS_PIXELS);

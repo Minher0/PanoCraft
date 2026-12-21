@@ -161,8 +161,18 @@ jobs:
           $d = "testdata\Été à la plage"
           ./target/release/panocraft-cli.exe stitch (Get-ChildItem "$d\photos\*.jpg").FullName -o "out\Panorama été.jpg" --fill fast
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          ./target/release/panocraft-cli.exe stitch "$d\video\loop360.mp4" -o "out\boucle 360.jpg" --scale 0.5
+          ./target/release/panocraft-cli.exe stitch "$d\video\loop360.mp4" -o "out\boucle 360.jpg" --scale 0.5 --project "out\boucle été.panocraft"
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          Remove-Item -Recurse "$d\video"
+          ./target/release/panocraft-cli.exe stitch "out\boucle été.panocraft" -o "out\boucle rouverte.jpg" --scale 0.5 --projection panini
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: AI completion (needs a 200 MB download)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $env:PANOCRAFT_ENGINE = "$PWD\engine"
+          ./target/release/panocraft-cli.exe stitch (Get-ChildItem "testdata\Été à la plage\photos\*.jpg").FullName -o "out\photos IA.jpg" --fill ai --scale 0.5
+          exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         if: always()
         with:

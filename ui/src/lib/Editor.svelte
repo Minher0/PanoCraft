@@ -203,6 +203,10 @@
     }, 350);
   }
   $effect(() => () => clearTimeout(fillTimer));
+  // the crop and export screens show the filled picture (also in a project just opened)
+  $effect(() => {
+    if (edit.tab !== "projection") untrack(() => { if (!doc.fillPreview) refreshFill(); });
+  });
   $effect(() => {
     if (status && !status.ai_runtime && untrack(() => edit.fillMode) === "ai") edit.fillMode = "fast";
   });
@@ -299,7 +303,7 @@
   <footer>
     <div class="segmented tabs" role="tablist">
       <button role="tab" aria-selected={edit.tab === "projection"} class:on={edit.tab === "projection"} onclick={() => (edit.tab = "projection")}>Projection</button>
-      <button role="tab" aria-selected={edit.tab === "crop"} class:on={edit.tab === "crop"} onclick={() => { edit.tab = "crop"; if (!doc.fillPreview) refreshFill(); }}>Recadrage</button>
+      <button role="tab" aria-selected={edit.tab === "crop"} class:on={edit.tab === "crop"} onclick={() => (edit.tab = "crop")}>Recadrage</button>
       <button role="tab" aria-selected={edit.tab === "export"} class:on={edit.tab === "export"} onclick={() => (edit.tab = "export")}>Exporter</button>
     </div>
 

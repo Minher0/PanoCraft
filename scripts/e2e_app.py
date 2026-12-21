@@ -147,6 +147,7 @@ def main(src, out):
         s.click("[role=tab]")
         s.click(".tab.on .close")
         s.wait("[role=alertdialog]", 5)
+        time.sleep(0.6)
         s.shot(f"{out}/app-7-ask.png")
         s.click("[role=alertdialog] button", "Enregistrer")
         t0 = time.time()
@@ -180,6 +181,26 @@ def main(src, out):
         s.wait(".done[role=status]", 900)
         assert os.path.getsize(again) > 10000, "export of the reopened project missing"
         print("OK", project, os.path.getsize(project))
+
+        # closing the window with unsaved changes asks first, and « Annuler » stays
+        close = "window.__TAURI_INTERNALS__.invoke('plugin:window|close', {label: 'main'})"
+        for answer in ("Annuler", "Ne pas enregistrer"):
+            s.js(close)
+            s.wait("[role=alertdialog]", 10)
+            assert "quitter" in s.js("return document.querySelector('[role=alertdialog]').innerText")
+            time.sleep(0.4)
+            if answer == "Annuler":
+                s.click("[role=alertdialog] button", answer)
+                time.sleep(0.5)
+                assert s.js("return !!document.querySelector('.editor') && !document.querySelector('[role=alertdialog]')")
+        try:
+            s.click("[role=alertdialog] button", "Ne pas enregistrer")
+            time.sleep(3)
+            s.js("return 1")
+        except Exception:
+            s = None  # the application is gone, as it should
+        assert s is None, "the application is still there"
+        print("OK close")
     finally:
         if s:
             try:

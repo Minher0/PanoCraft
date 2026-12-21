@@ -4,6 +4,8 @@
 //! that does not cover it: the patch comes out black though other images show
 //! what is there. Such patches are found by comparing the result with the
 //! layers, and filled from the layers, shifted to the colours around.
+//! It also calls opaque a few black pixels that no image covers, along the
+//! edges: they are made transparent, for what they are.
 
 use crate::imageops::{self, Canvas};
 use anyhow::Result;
@@ -46,6 +48,14 @@ fn put(img: &mut DynamicImage, x: u32, y: u32, v: [f32; 3]) {
             let [r, g, b] = v.map(|c| c.round() as u8);
             i.put_pixel(x, y, image::Rgba([r, g, b, u8::MAX]));
         }
+        _ => {}
+    }
+}
+
+fn clear(img: &mut DynamicImage, x: u32, y: u32) {
+    match img {
+        DynamicImage::ImageRgba16(i) => i.put_pixel(x, y, image::Rgba([0; 4])),
+        DynamicImage::ImageRgba8(i) => i.put_pixel(x, y, image::Rgba([0; 4])),
         _ => {}
     }
 }
@@ -128,6 +138,10 @@ fn mend_with(canvas: &mut Canvas, count: usize, load: &(dyn Fn(usize) -> Result<
         })
         .collect();
     drop(floor);
+    let empty = |i: &usize| state[*i] == 3;
+    for i in (0..state.len()).filter(empty) {
+        clear(&mut canvas.img, (i as i64 % w) as u32, (i as i64 / w) as u32);
+    }
     // separate holes, each grown from its black core
     let mut hole = vec![0u32; (w * h) as usize];
     let mut holes: Vec<Vec<usize>> = Vec::new();
@@ -302,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn real_black_and_uncovered_parts_stay() {
+    fn real_black_stays_and_uncovered_parts_are_empty() {
         // a black object seen by one image, and a corner no image covers
         let object = |x: i64, y: i64| (80..100).contains(&x) && (50..60).contains(&y);
         let corner = |x: i64, y: i64| x >= 180 && y >= 100;
@@ -318,6 +332,10 @@ mod tests {
             l
         });
         assert_eq!(n, 0);
-        assert_eq!(c.img.to_rgba8(), before.to_rgba8());
+        for (x, y, p) in before.to_rgba8().enumerate_pixels() {
+            let q = get(&c.img, x, y);
+            assert_eq!(q[3] > 0.0, !corner(x as i64 + 10, y as i64 + 20));
+            assert_eq!(q[0], p[0] as f32);
+        }
     }
 }

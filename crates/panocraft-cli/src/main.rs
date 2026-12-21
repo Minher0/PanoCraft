@@ -29,6 +29,9 @@ Options de stitch :
   --start 1.5 --end 8   (vidéo) plage en secondes
   --step 0.4            (vidéo) part de vue nouvelle exigée de chaque image retenue
   --preview out.png     enregistre aussi l'aperçu rapide
+  --project p.panocraft enregistre aussi le projet (il peut servir d'entrée à la place des photos)
+  --sphere              aperçus tirés d'une sphère fusionnée, comme dans l'application
+  --verbose             toute la progression
   --keep                conserve le dossier de travail";
 
 fn main() {
@@ -108,6 +111,8 @@ fn stitch(engine: &Engine, args: &[String]) -> Result<()> {
     let mut preview_out: Option<PathBuf> = None;
     let mut keep = false;
     let mut sphere = false;
+    let mut project_out: Option<PathBuf> = None;
+    let mut verbose = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -132,6 +137,9 @@ fn stitch(engine: &Engine, args: &[String]) -> Result<()> {
             "--keep" => keep = true,
             // previews as the app makes them: one blended sphere, then views of it
             "--sphere" => sphere = true,
+            "--project" => project_out = Some(PathBuf::from(it.next().ok_or_else(|| anyhow!("--project sans fichier"))?)),
+            // every piece of news, to look for silences
+            "--verbose" => verbose = true,
             s if s.starts_with('-') => bail!("option inconnue : {s}\n\n{USAGE}"),
             s => inputs.push(PathBuf::from(s)),
         }
@@ -145,7 +153,9 @@ fn stitch(engine: &Engine, args: &[String]) -> Result<()> {
     let ctx = JobCtx::new(Arc::new(AtomicBool::new(false)), move |e| {
         let mut l = last.lock().unwrap();
         let pct = (e.progress * 100.0) as i32;
-        if l.0 != e.label || pct >= l.1 + 5 {
+        if verbose {
+            eprintln!("[{:7.2}s] {:5.1}% {:9} {} {}", t0.elapsed().as_secs_f32(), e.progress * 100.0, e.stage, e.label, e.detail);
+        } else if l.0 != e.label || pct >= l.1 + 5 {
             eprintln!("[{:6.1}s] {:3}%  {:9} {} {}", t0.elapsed().as_secs_f32(), pct, e.stage, e.label, e.detail);
             *l = (e.label.clone(), pct);
         }
@@ -169,11 +179,17 @@ fn stitch(engine: &Engine, args: &[String]) -> Result<()> {
         bail!("complétion IA indisponible dans cette version");
     }
 
-    let mut project = Project::create(engine, &inputs)?;
-    eprintln!("dossier de travail : {}", project.dir.display());
-    project.prepare(engine, &settings, &ctx.sub(0.0, 0.15))?;
-    eprintln!("{} images", project.images.len());
-    let info = project.align(engine, &settings, &ctx.sub(0.15, 0.6))?;
+    let mut project;
+    let info = if inputs.len() == 1 && panocore::file::is_project(&inputs[0]) {
+        project = panocore::file::open(&inputs[0], &ctx.sub(0.0, 0.1))?.project;
+        project.info.clone().ok_or_else(|| anyhow!("ce projet n'est pas encore assemblé"))?
+    } else {
+        project = Project::create(engine, &inputs)?;
+        eprintln!("dossier de travail : {}", project.dir.display());
+        project.prepare(engine, &settings, &ctx.sub(0.0, 0.15))?;
+        eprintln!("{} images", project.images.len());
+        project.align(engine, &settings, &ctx.sub(0.15, 0.6))?
+    };
     eprintln!(
         "aligné : projection {} · {:.0}°×{:.0}° · {}×{} · 360°={} sphère={} · {} points · non reliées : {:?} · placées d'après le mouvement : {:?} · rendues : {}",
         info.projection, info.hfov, info.vfov, info.width, info.height, info.is360, info.full_sphere, info.control_points, info.unconnected_images, info.approx_images, info.used_images.len()
@@ -187,6 +203,10 @@ fn stitch(engine: &Engine, args: &[String]) -> Result<()> {
     }
     let preview = project.preview(engine, 2000, &ctx.sub(0.62, 0.7))?;
     eprintln!("aperçu {}×{} · couverture {:.1} % · recadrage auto {:?}", preview.width, preview.height, preview.coverage * 100.0, preview.autocrop);
+    if let Some(p) = &project_out {
+        panocore::file::save(&project, Some(&preview), &[], serde_json::Value::Null, p, &JobCtx::silent())?;
+        eprintln!("projet enregistré : {}", p.display());
+    }
     if let Some(p) = &preview_out {
         std::fs::copy(&preview.path, p)?;
     }
