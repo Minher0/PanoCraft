@@ -18,6 +18,8 @@
   --primary-container: #24375a;
   --on-primary-container: #d8e5ff;
   --tertiary: #f3c37e;
+  /* brand: PanoCraft amber (logo only; see branding/kit/guidelines.md) */
+  --brand: #f59e2c;
   --error: #ffb4ab;
   --error-container: #5c1d18;
   --scrim: rgb(5 6 8 / 0.62);

@@ -92,7 +92,7 @@
 <div class="shell" class:drag={dragOver}>
   <header>
     <button class="brand" onclick={restart} title="Nouveau panorama" disabled={!!busy?.modal}>
-      <span class="logo" aria-hidden="true"></span>
+      <svg class="logo" viewBox="20 22 216 208" aria-hidden="true"><path d="M40 72 H62.67 A16 16 0 0 1 78.67 88 V110 A16 16 0 0 1 62.67 126 H40 A16 16 0 0 1 24 110 V88 A16 16 0 0 1 40 72 Z M40 154 H62.67 A16 16 0 0 1 78.67 170 V182 A16 16 0 0 1 62.67 198 H40 A16 16 0 0 1 24 182 V170 A16 16 0 0 1 40 154 Z M116.67 26 H139.33 A16 16 0 0 1 155.33 42 V110 A16 16 0 0 1 139.33 126 H116.67 A16 16 0 0 1 100.67 110 V42 A16 16 0 0 1 116.67 26 Z M116.67 154 H139.33 A16 16 0 0 1 155.33 170 V210 A16 16 0 0 1 139.33 226 H116.67 A16 16 0 0 1 100.67 210 V170 A16 16 0 0 1 116.67 154 Z M193.33 52 H216 A16 16 0 0 1 232 68 V110 A16 16 0 0 1 216 126 H193.33 A16 16 0 0 1 177.33 110 V68 A16 16 0 0 1 193.33 52 Z M193.33 154 H216 A16 16 0 0 1 232 170 V170 A16 16 0 0 1 216 186 H193.33 A16 16 0 0 1 177.33 170 V170 A16 16 0 0 1 193.33 154 Z"/></svg>
       <span>PanoCraft</span>
     </button>
     <nav class="steps" aria-label="Étapes">
@@ -161,9 +161,8 @@
   .logo {
     width: 22px;
     height: 22px;
-    border-radius: 7px;
-    background: linear-gradient(135deg, #5aa8ff, #f0a35e);
-    mask: radial-gradient(circle at 50% 120%, transparent 52%, #000 53%);
+    flex-shrink: 0;
+    fill: var(--brand);
   }
   .steps {
     display: flex;

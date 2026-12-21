@@ -1,4 +1,9 @@
-# PanoCraft
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="branding/kit/master/panocraft-horizontal-dark.svg">
+    <img alt="PanoCraft" src="branding/kit/master/panocraft-horizontal.svg" width="360">
+  </picture>
+</h1>
 
 **Assemblage de panoramas photo et vidéo pour Windows : une alternative moderne et gratuite à Microsoft ICE.**
 Le moteur d'assemblage est [Hugin](https://hugin.sourceforge.io/), piloté automatiquement.
@@ -48,6 +53,7 @@ crates/panocore/  Cœur Rust, testable sans interface ─┘
    export.rs     JPEG + XMP GPano, PNG, TIFF
 crates/panocraft-cli/  la même chaîne en ligne de commande
 engine/        (généré) Hugin, enblend, ffmpeg, ONNX Runtime pour Windows
+branding/      logo : brief, exploration, kit final (branding/kit, guide d'usage)
 ```
 
 Les outils Hugin sont appelés comme programmes séparés. Ils travaillent dans `%LOCALAPPDATA%\PanoCraft\work`, sur des copies aux noms ASCII. Les aperçus sont calculés sur des images réduites. Seul l'export travaille en pleine résolution.

@@ -1,0 +1,37 @@
+{
+  "brand": "PanoCraft",
+  "tagline": "",
+  "brief": "Une application gratuite pour Windows qui transforme une vidéo ou des photos en panorama, jusqu'à la sphère 360°, sans réglage. Elle doit paraître simple et sérieuse : « ça va juste marcher ».",
+  "adjectives": ["sobre", "précis", "rapide", "ouvert", "immersif"],
+  "criteria": "Réussite : explicite sans être un rectangle à montagnes, reconnaissable à 16 px, fonctionne en une couleur, se distingue du bleu de Hugin, ICE et PTGui.",
+  "mockups": ["app-icon", "website", "readme", "favicon-tab", "sticker", "tshirt"],
+  "nav": ["Télécharger", "Fonctionnement", "GitHub"],
+  "brand_color": "#F59E2C",
+  "tile_color": "#121316",
+  "greyscale": false,
+  "final": true,
+  "designer": "PanoCraft",
+  "round": 3,
+  "concepts": [
+    {
+      "name": "Balayage",
+      "symbol": "../master/panocraft-symbol.svg",
+      "lockup": "../master/panocraft-horizontal.svg",
+      "stacked": "../master/panocraft-stacked.svg",
+      "avatar": "../master/panocraft-app-icon.svg",
+      "symbol_on_tile": "../master/panocraft-symbol.svg",
+      "symbol_on_dark": "../master/panocraft-symbol.svg",
+      "lockup_on_dark": "../master/panocraft-horizontal-dark.svg",
+      "stacked_on_dark": "../master/panocraft-stacked-dark.svg",
+      "idea": "Les images d'un balayage à main levée, décalées, mais réunies par un horizon parfaitement droit.",
+      "rationale": [
+        "Montre ce que fait PanoCraft : des images irrégulières deviennent un panorama droit",
+        "L'horizon, plus épais que les autres joints, reste lisible jusqu'à 16 px",
+        "Ambre « heure dorée » : chaud et distinct du bleu de la catégorie",
+        "Une version dessinée pour les petites tailles, une autre pour les fonds sombres"
+      ]
+    }
+  ],
+  "recommendation": "Balayage, en ambre sur fond encre pour l'icône et en ambre + encre pour le logo complet.",
+  "next_steps": ["Icônes intégrées à l'application", "Publication avec la prochaine version", "Dépôt de marque à vérifier par un professionnel si le projet grandit"]
+}

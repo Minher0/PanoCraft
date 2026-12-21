@@ -151,7 +151,7 @@ fn stitch(engine: &Engine, args: &[String]) -> Result<()> {
     let mut lama = if fill == FillMode::Ai {
         let ort = engine.onnxruntime.clone().ok_or_else(|| anyhow!("ONNX Runtime introuvable (définissez ORT_DYLIB_PATH)"))?;
         let model = panocore::lama::download_model(&ctx)?;
-        let l = panocore::lama::Lama::load(&ort, &model).context("chargement de LaMa")?;
+        let l = anyhow::Context::context(panocore::lama::Lama::load(&ort, &model), "chargement de LaMa")?;
         eprintln!("LaMa sur {}", l.device);
         Some(l)
     } else {
