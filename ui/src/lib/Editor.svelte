@@ -281,6 +281,14 @@
     </div>
     {#if edit.tab === "projection"}
       <div class="hint chip">Glissez l'image pour la réorienter</div>
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div class="turn" onpointerdown={(e) => e.stopPropagation()}>
+        {#if rotated}
+          <button class="btn" onclick={() => applyView({ ...edit.view, yaw: 0, pitch: 0, roll: 0 })}>Réinitialiser</button>
+        {/if}
+        <button class="btn icon" title="Pencher de 1° vers la gauche" aria-label="Pencher de 1° vers la gauche" onclick={() => applyView({ ...edit.view, roll: edit.view.roll - 1 })}>⟲</button>
+        <button class="btn icon" title="Pencher de 1° vers la droite" aria-label="Pencher de 1° vers la droite" onclick={() => applyView({ ...edit.view, roll: edit.view.roll + 1 })}>⟳</button>
+      </div>
     {/if}
     {#if lastExport}
       <div class="done" role="status">
@@ -313,14 +321,6 @@
           {#each projections as [id, label]}
             <button aria-pressed={edit.view.projection === id} class:on={edit.view.projection === id} onclick={() => applyView({ ...edit.view, projection: id })}>{label}</button>
           {/each}
-        </div>
-        <div class="group">
-          <span class="muted small">Inclinaison</span>
-          <button class="btn ghost icon" title="Pivoter de -1°" onclick={() => applyView({ ...edit.view, roll: edit.view.roll - 1 })}>⟲</button>
-          <button class="btn ghost icon" title="Pivoter de +1°" onclick={() => applyView({ ...edit.view, roll: edit.view.roll + 1 })}>⟳</button>
-          {#if rotated}
-            <button class="btn ghost" onclick={() => applyView({ ...edit.view, yaw: 0, pitch: 0, roll: 0 })}>Réinitialiser</button>
-          {/if}
         </div>
       {:else if edit.tab === "crop"}
         <div class="segmented">
@@ -456,6 +456,23 @@
     pointer-events: none;
     animation: fadein var(--motion-slow-effects) both;
   }
+  .turn {
+    position: absolute;
+    right: var(--s-4);
+    bottom: var(--s-4);
+    display: flex;
+    gap: var(--s-2);
+  }
+  .turn .btn {
+    min-height: 36px;
+    background: rgb(40 42 48 / 0.85);
+  }
+  .turn .btn:hover {
+    background: var(--surface-container-highest);
+  }
+  .turn .icon {
+    width: 36px;
+  }
   .inline-busy {
     animation: fadein var(--motion-default-effects) 350ms both;
     position: absolute;
@@ -529,7 +546,7 @@
   .done {
     position: absolute;
     right: var(--s-5);
-    bottom: var(--s-4);
+    bottom: calc(var(--s-4) + 48px);
     display: flex;
     align-items: center;
     gap: var(--s-4);

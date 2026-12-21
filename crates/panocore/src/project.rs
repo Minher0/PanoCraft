@@ -514,6 +514,11 @@ impl Project {
                 engine.run("pano_modify", &[format!("--fov={cap}"), "--canvas=AUTO".into(), "-o".into(), capped.to_string_lossy().into_owned(), snapped.to_string_lossy().into_owned()], &dir, ctx, &mut |_| {})?;
                 pto = Pto::load(&capped)?;
             }
+            if pto.projection() == proj::PANINI {
+                // so do the zenith and the nadir of a sphere, upwards and downwards
+                let (w, h) = pto.canvas();
+                pto.set_canvas(w, h.min(w * 3 / 4));
+            }
             if view.projection == Projection::LittlePlanet {
                 // round: as tall as wide, whatever the shape of the panorama;
                 // at that size the horizon is as sharp as in the full panorama

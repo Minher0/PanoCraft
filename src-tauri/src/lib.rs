@@ -356,6 +356,30 @@ async fn save_project(app: AppHandle, state: State<'_, Shared>, doc: u32, path: 
     .await
 }
 
+/// Summary of a project saved without one, from the images it contains.
+fn summary_of(project: &Project) -> anyhow::Result<SourceSummary> {
+    let dir = project.dir.join("thumbs");
+    std::fs::create_dir_all(&dir)?;
+    let thumbs = |images: Vec<&PathBuf>| -> Vec<String> {
+        images
+            .par_iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let t = dir.join(format!("t{i:04}.jpg"));
+                if thumb(f, &t).is_ok() { text(&t) } else { String::new() }
+            })
+            .collect()
+    };
+    Ok(match &project.source {
+        Source::Photos { files } => SourceSummary { kind: "photos".into(), files: files.iter().map(|f| text(f)).collect(), thumbs: thumbs(files.iter().collect()), video: None, missing: false },
+        Source::Video { file, info } => {
+            let n = project.images.len();
+            let some = (0..n.min(8)).map(|k| &project.images[k * n / n.min(8)]).collect();
+            SourceSummary { kind: "video".into(), files: vec![text(file)], thumbs: thumbs(some), video: Some(info.clone()), missing: false }
+        }
+    })
+}
+
 #[derive(Serialize)]
 struct OpenedProject {
     summary: SourceSummary,
@@ -368,10 +392,16 @@ async fn open_project(app: AppHandle, state: State<'_, Shared>, doc: u32, path: 
     let app2 = app.clone();
     job(app, state.inner(), doc, false, move |_, work, ctx| {
         let mut o = file::open(Path::new(&path), ctx)?;
-        let mut summary: SourceSummary = serde_json::from_value(o.ui["summary"].take())?;
-        // thumbnails that could not be made have no file
-        let mut thumbs = o.thumbs.iter();
-        summary.thumbs = summary.thumbs.iter().map(|t| if t.is_empty() { String::new() } else { thumbs.next().map(|t| text(t)).unwrap_or_default() }).collect();
+        let mut summary = match serde_json::from_value::<SourceSummary>(o.ui["summary"].take()) {
+            Ok(mut summary) => {
+                // thumbnails that could not be made have no file
+                let mut thumbs = o.thumbs.iter();
+                summary.thumbs = summary.thumbs.iter().map(|t| if t.is_empty() { String::new() } else { thumbs.next().map(|t| text(t)).unwrap_or_default() }).collect();
+                summary
+            }
+            // saved by panocraft-cli
+            Err(_) => summary_of(&o.project)?,
+        };
         summary.missing = o.video_missing;
         if let Source::Video { file, .. } = &o.project.source {
             summary.files = vec![text(file)];
