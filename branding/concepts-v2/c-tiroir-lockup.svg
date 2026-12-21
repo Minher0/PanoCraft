@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 256" width="880" height="256" role="img" aria-labelledby="title">
+  <title id="title">PanoCraft — Tiroir (lockup, texte non vectorisé : exploration)</title>
+  <g transform="translate(16 32) scale(0.75)">
+  <path fill="#111" d="M23.19 94 A84 84 0 0 1 176.81 94 Z M23.19 162 A84 84 0 0 0 176.81 162 Z M18.93 106 H218 A22.0 22.0 0 0 1 218 150 H18.93 A84 84 0 0 1 18.93 106 Z"/>
+  </g>
+  <text x="248" y="168" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="112" font-weight="600" letter-spacing="-2" fill="#111">PanoCraft</text>
+</svg>
