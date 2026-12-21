@@ -173,6 +173,34 @@ jobs:
           $env:PANOCRAFT_ENGINE = "$PWD\engine"
           ./target/release/panocraft-cli.exe stitch (Get-ChildItem "testdata\Été à la plage\photos\*.jpg").FullName -o "out\photos IA.jpg" --fill ai --scale 0.5
           exit $LASTEXITCODE
+      - name: Installed app opens projects by double-click
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem target/release/bundle/nsis/*.exe | Select-Object -First 1).FullName
+          Start-Process $setup -ArgumentList "/S" -Wait
+          $class = (Get-ItemProperty "HKCU:\Software\Classes\.panocraft").'(default)'
+          $command = (Get-ItemProperty "HKCU:\Software\Classes\$class\shell\open\command").'(default)'
+          Write-Host ".panocraft -> $class -> $command"
+          if ($command -notmatch "panocraft") { exit 1 }
+          Copy-Item "out\boucle été.panocraft" "out\autre projet.panocraft"
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          function Shot($name) {
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $i.Save("$PWD\out\$name.png")
+          }
+          # as the Explorer does
+          Start-Process "$PWD\out\boucle été.panocraft"
+          Start-Sleep 25
+          Shot "app-1"
+          Start-Process "$PWD\out\autre projet.panocraft"
+          Start-Sleep 12
+          Shot "app-2"
+          $n = @(Get-Process panocraft -ErrorAction SilentlyContinue).Count
+          Write-Host "$n processus PanoCraft"
+          Get-Process panocraft -ErrorAction SilentlyContinue | Stop-Process
+          if ($n -ne 1) { exit 1 }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
