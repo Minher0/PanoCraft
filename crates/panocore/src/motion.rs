@@ -129,6 +129,8 @@ pub struct Track {
     pub confidence: Vec<f32>,
     /// How far the picture moved since the previous frame, in frame widths.
     pub speed: Vec<f32>,
+    /// How many patches of each frame show something to follow (0: plain sky).
+    pub detail: Vec<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -343,6 +345,34 @@ const PATCH: usize = 48;
 /// Minimum correlation peak for a patch match to count.
 const MIN_PEAK: f32 = 0.09;
 
+/// Least texture of a patch, as the variance left once a smooth gradient is
+/// taken out. A plain sky keeps 0.2–0.5 (compression noise, which stays put
+/// when the camera turns and would pass for a still camera), the faintest
+/// clouds 3 and more.
+const MIN_TEXTURE: f32 = 1.5;
+
+/// Variance of a patch around its best-fitting quadratic surface.
+fn texture(v: &[f32]) -> f32 {
+    // polynomials orthogonal over the samples −1..1, in x and in y
+    let n = PATCH;
+    let c = |i: usize| (2 * i) as f32 / (n - 1) as f32 - 1.0;
+    let m2 = (0..n).map(|i| c(i) * c(i)).sum::<f32>() / n as f32;
+    let basis: [fn(f32, f32, f32) -> f32; 6] = [|_, _, _| 1.0, |x, _, _| x, |_, y, _| y, |x, y, _| x * y, |x, _, m| x * x - m, |_, y, m| y * y - m];
+    let mut left = v.iter().map(|a| a * a).sum::<f32>();
+    let mean = v.iter().sum::<f32>() / v.len() as f32;
+    left -= mean * mean * v.len() as f32;
+    for b in &basis[1..] {
+        let (mut p, mut q) = (0f32, 0f32);
+        for (i, a) in v.iter().enumerate() {
+            let e = b(c(i % n), c(i / n), m2);
+            p += e * (a - mean);
+            q += e * e;
+        }
+        left -= p * p / q;
+    }
+    (left / v.len() as f32).max(0.0)
+}
+
 /// Top-left corners of the patches: a grid over the picture.
 fn patch_grid(w: usize, h: usize) -> Vec<(usize, usize)> {
     let s = PATCH;
@@ -406,9 +436,7 @@ impl<'a> Tracker<'a> {
             .par_iter()
             .map(|&(x0, y0)| {
                 let v: Vec<f32> = (0..PATCH * PATCH).map(|i| img[(y0 + i / PATCH) * w + x0 + i % PATCH] as f32).collect();
-                let mean = v.iter().sum::<f32>() / v.len() as f32;
-                let var = v.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / v.len() as f32;
-                (var > 4.0).then(|| self.pc.spectrum_f32(&v))
+                (texture(&v) > MIN_TEXTURE).then(|| self.pc.spectrum_f32(&v))
             })
             .collect();
         Key { frame, spectra }
@@ -462,13 +490,29 @@ impl<'a> Tracker<'a> {
         (res.into_iter().filter_map(|r| r.0).collect(), inside)
     }
 
+    /// Number of patches of a frame with enough texture to be matched.
+    fn detail(&self, frame: usize) -> usize {
+        let img = self.clip.frame(frame);
+        let w = self.clip.w;
+        let mut v = vec![0f32; PATCH * PATCH];
+        self.grid
+            .iter()
+            .filter(|&&(x0, y0)| {
+                v.iter_mut().enumerate().for_each(|(i, p)| *p = img[(y0 + i / PATCH) * w + x0 + i % PATCH] as f32);
+                texture(&v) > MIN_TEXTURE
+            })
+            .count()
+    }
+
     /// Rotation from the key frame to frame `t`, starting from `pred`.
     fn track(&self, key: &Key, t: usize, pred: M3) -> Option<(M3, f32, usize, usize)> {
         let mut r = pred;
         let mut last = None;
+        // mostly plain sky: the few patches on the land below must do
+        let least = if key.spectra.iter().flatten().count() < 8 { 3 } else { 5 };
         for _ in 0..3 {
             let (obs, inside) = self.measure(key, t, &r);
-            if obs.len() < 5 {
+            if obs.len() < least {
                 return None;
             }
             let (r2, rms, n) = solve(&self.lens, &obs, r)?;
@@ -480,7 +524,7 @@ impl<'a> Tracker<'a> {
             }
         }
         let (n, inside, rms, nobs) = last?;
-        if n < 5 || rms > 1.6 || n * 2 < nobs {
+        if n < least || rms > 1.6 || n * 2 < nobs {
             return None;
         }
         let conf = (n as f32 / self.grid.len() as f32).min(1.0) * (1.0 - rms as f32 / 2.0).clamp(0.2, 1.0);
@@ -517,6 +561,26 @@ impl<'a> Tracker<'a> {
     }
 }
 
+/// How far the picture moves before each frame, in frame widths.
+pub fn speeds(cams: &[M3], lens: &Lens) -> Vec<f32> {
+    let centres: Vec<(f64, f64)> = (0..15).map(|k| (lens.w * ((k % 5) as f64 + 0.5) / 5.0, lens.h * ((k / 5) as f64 + 0.5) / 3.0)).collect();
+    let step = |a: &M3, b: &M3| {
+        let inc = rot::mul(b, &rot::transpose(a));
+        let moves: Vec<f64> = centres.iter().filter_map(|c| lens.project(rot::apply(&inc, lens.unproject(c.0, c.1))).map(|q| (q.0 - c.0).hypot(q.1 - c.1))).collect();
+        if moves.is_empty() {
+            1.0
+        } else {
+            (moves.iter().sum::<f64>() / moves.len() as f64 / lens.w) as f32
+        }
+    };
+    let mut out: Vec<f32> = cams.windows(2).map(|w| step(&w[0], &w[1])).collect();
+    if let Some(&first) = out.first() {
+        out.insert(0, first);
+    }
+    out.resize(cams.len(), 0.0);
+    out
+}
+
 /// Follows the camera through the clip.
 pub fn track(clip: &Clip, lens: Lens, progress: &(dyn Fn(f32) + Sync)) -> Track {
     let n = clip.len;
@@ -524,8 +588,9 @@ pub fn track(clip: &Clip, lens: Lens, progress: &(dyn Fn(f32) + Sync)) -> Track 
     let mut cams = vec![rot::IDENTITY; n];
     let mut confidence = vec![1f32; n];
     let mut speed = vec![0f32; n];
+    let detail: Vec<usize> = (0..n).into_par_iter().map(|i| tr.detail(i)).collect();
     if n == 0 {
-        return Track { cams, confidence, speed };
+        return Track { cams, confidence, speed, detail };
     }
     let mut key = tr.key(0);
     let mut key_cam = rot::IDENTITY;
@@ -538,7 +603,8 @@ pub fn track(clip: &Clip, lens: Lens, progress: &(dyn Fn(f32) + Sync)) -> Track 
         let mut jump = None;
         if result.is_none() {
             // sudden move: start again from the global shift between the frames
-            jump = tr.shift_rotation(t - 1, t);
+            // (a plain sky would always answer "no move")
+            jump = if detail[t - 1].min(detail[t]) >= 3 { tr.shift_rotation(t - 1, t) } else { None };
             if let Some(g) = jump {
                 result = tr.track(&key, t, rot::mul(&g, &rel_prev));
             }
@@ -583,7 +649,7 @@ pub fn track(clip: &Clip, lens: Lens, progress: &(dyn Fn(f32) + Sync)) -> Track 
         }
     }
     speed[0] = speed.get(1).copied().unwrap_or(0.0);
-    Track { cams, confidence, speed }
+    Track { cams, confidence, speed, detail }
 }
 
 // ---------------------------------------------------------------------------
@@ -627,8 +693,7 @@ fn calibration_matches(clip: &Clip) -> Vec<(usize, usize, Vec<((f64, f64), (f64,
                     continue;
                 }
                 let pa: Vec<f32> = (0..PATCH * PATCH).map(|q| a[(y0 + q / PATCH) * w + x0 + q % PATCH] as f32).collect();
-                let mean = pa.iter().sum::<f32>() / pa.len() as f32;
-                if pa.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / (pa.len() as f32) < 4.0 {
+                if texture(&pa) < MIN_TEXTURE {
                     continue;
                 }
                 let pb: Vec<f32> = (0..PATCH * PATCH).map(|q| b[(y1 as usize + q / PATCH) * w + x1 as usize + q % PATCH] as f32).collect();

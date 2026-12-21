@@ -130,6 +130,11 @@ impl Engine {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         cmd.stdin(Stdio::null());
+        // By default the threads of Hugin's tools wait for each other by
+        // spinning: on a busy computer, enblend gets more than ten times slower.
+        if std::env::var_os("OMP_WAIT_POLICY").is_none() {
+            cmd.env("OMP_WAIT_POLICY", "passive");
+        }
         cmd
     }
 

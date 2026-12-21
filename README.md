@@ -10,6 +10,7 @@ Le moteur d'assemblage est [Hugin](https://hugin.sourceforge.io/), piloté autom
 
 - **Glisser-déposer → panorama.** Photos (JPEG, PNG, TIFF) ou **une vidéo** (MP4, MOV…).
 - **Vidéo d'abord.** PanoCraft suit la rotation 3D de la caméra image par image et mesure son champ de vision. Il garde les images nettes qui couvrent tout ce que la vidéo a montré, quel que soit le trajet : allers-retours, rangées, vues vers le sol ou le ciel, tours de drone de la verticale au zénith.
+- **Ciel bleu et mer lisse.** Un ciel uni n'offre aucun repère. Si la vidéo contient l'orientation de la nacelle (drones DJI), PanoCraft la lit et place ces images au bon endroit. Sinon, il laisse de côté ce qu'il ne peut pas situer, plutôt que de le placer au hasard.
 - **360° et sphères.** Détection automatique du tour complet, fusion sans raccord gauche/droite, export équirectangulaire avec métadonnées *Photo Sphere* (GPano) reconnues par Google Photos et Facebook.
 - **Projections simples :** Auto, Plane, Cylindrique, Sphérique, Panini, Mercator, Petite planète. Il suffit de glisser l'image pour la réorienter.
 - **Recadrage automatique** (plus grand rectangle sans vide) ou cadre libre.
@@ -45,7 +46,11 @@ crates/panocore/  Cœur Rust, testable sans interface ─┘
    video.rs      ffmpeg, netteté, sélection par couverture de la sphère, extraction
    motion.rs     suivi de la rotation 3D de la caméra, mesure du champ de vision
    rot.rs        rotations 3D, conventions de Hugin, mise à niveau de l'horizon
-   render.rs     nona + enblend (export) / verdandi (aperçu)
+   telemetry.rs  orientation de la nacelle enregistrée dans les vidéos DJI
+   exposure.rs   harmonisation des couleurs entre les images d'une vidéo
+   render.rs     nona + enblend (export)
+   mend.rs       réparation des trous laissés par enblend
+   blend.rs      fusion rapide de l'aperçu (verdandi en secours)
    project.rs    orchestration : sources → alignement → vue → aperçu → export
    crop.rs       recadrage automatique
    fill.rs       complétion (push-pull, tuiles LaMa, raccord 360°, pôles)
@@ -96,6 +101,7 @@ La CI fait le reste. Elle teste, construit l'installateur, puis crée le tag `v<
 - **Vidéo :** la qualité dépend de la source. Le *rolling shutter*, le flou de bougé et la compression réduisent la netteté. Les vidéos HDR (HLG/Dolby Vision) sont converties sans mappage de tons, donc avec des couleurs ternes.
 - **Formats :** le HEIC/HEIF des iPhone n'est pas encore lu (exportez en JPEG). Le RAW non plus.
 - **Complétion IA :** elle *invente* un contenu plausible. C'est excellent pour le ciel, le sol ou les textures, moins pour de grandes structures. Sans GPU DirectX 12, elle tourne sur le CPU : comptez quelques dizaines de secondes à quelques minutes.
+- **Ciel sans nuage :** sans orientation enregistrée par l'appareil, les images qui ne montrent que du ciel bleu sont laissées de côté. Le haut du panorama reste alors vide ; le remplissage peut le compléter.
 - **Objectif inconnu :** en photo, sans données EXIF ni choix d'objectif, le champ de vision est supposé, puis optimisé par Hugin. En vidéo, il est mesuré d'après le mouvement. Si la caméra bouge trop peu pour le mesurer, PanoCraft suppose 65°, puis Hugin l'optimise.
 
 ## Licences

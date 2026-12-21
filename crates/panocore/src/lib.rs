@@ -4,12 +4,16 @@
 //! command line (`panocraft-cli`) and tested on any OS where Hugin is installed.
 
 pub mod align;
+pub mod blend;
 pub mod engine;
+pub mod exposure;
 pub mod imageops;
 pub mod job;
 pub mod pto;
 pub mod render;
 pub mod rot;
+pub mod telemetry;
+pub mod mend;
 pub mod motion;
 pub mod video;
 pub mod crop;

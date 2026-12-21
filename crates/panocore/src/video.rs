@@ -13,6 +13,7 @@ use crate::job::{Cancelled, JobCtx};
 use anyhow::{anyhow, bail, Context, Result};
 use crate::motion::{self, Clip, Lens};
 use crate::rot::{self, M3};
+use crate::telemetry;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -137,6 +138,21 @@ pub struct FrameStat {
     pub confidence: f32,
     /// Picture motion since the previous analysed frame, in frame widths.
     pub speed: f32,
+    /// Parts of the picture (out of 15 or more) that show some detail; the
+    /// others are plain sky, that nothing can match.
+    pub detail: usize,
+    /// Frames of the same stretch are placed relative to each other. A new
+    /// stretch starts when the camera was lost for a while: its place among
+    /// the others is unknown. None: lost.
+    pub stretch: Option<usize>,
+}
+
+impl FrameStat {
+    /// Nothing but plain sky (or its glare around the sun): any match found in
+    /// such a picture is noise.
+    pub fn plain(&self) -> bool {
+        self.detail == 0 || self.sharpness < 8.0
+    }
 }
 
 /// Camera motion through the video.
@@ -147,6 +163,9 @@ pub struct Motion {
     pub hfov: f64,
     /// `hfov` was measured from the motion (not given nor assumed).
     pub hfov_measured: bool,
+    /// The orientations come from the drone's own record, not from the
+    /// pictures only: good to a few degrees everywhere.
+    pub recorded: bool,
     /// Camera model at the analysis size.
     pub lens: Lens,
 }
@@ -177,6 +196,10 @@ pub fn analyze(engine: &Engine, path: &Path, info: &VideoInfo, range: TimeRange,
     let every = ((expected / MAX_ANALYSIS_FRAMES as f64).ceil() as usize).max(1);
     let (w, h) = (aw as usize, ah as usize);
     let decode = ctx.sub(0.0, 0.6);
+    let telemetry = {
+        let (engine, path, fps) = (engine.clone(), path.to_path_buf(), info.fps);
+        std::thread::spawn(move || telemetry::read(&engine, &path, fps))
+    };
     // the graphics card decodes 4K HEVC much faster; plain decoding if it fails
     let (data, sharpness, times) = match decode_small(engine, path, range, w, h, every, expected, true, &decode) {
         Ok(d) if !d.1.is_empty() => d,
@@ -214,6 +237,18 @@ pub fn analyze(engine: &Engine, path: &Path, info: &VideoInfo, range: TimeRange,
         measured = true;
     }
     ctx.check()?;
+    let sure: Vec<bool> = track.confidence.iter().map(|&c| c > 0.0).collect();
+    let (mut stretch, mut recorded) = (stretches(&track, info.fps / every as f64), false);
+    if let Ok(Some(t)) = telemetry.join() {
+        let start = range.start.unwrap_or(0.0).max(0.0);
+        let at: Vec<f64> = if times.len() == n { times.iter().map(|t| start + t).collect() } else { (0..n).map(|i| start + (i * every) as f64 / info.fps).collect() };
+        if let Some(cams) = t.orientations(&at, info.fps, &track.cams, &sure) {
+            track.cams = telemetry::fuse(&track.cams, &sure, &cams, &at);
+            track.speed = motion::speeds(&track.cams, &lens);
+            stretch = vec![Some(0); n];
+            recorded = true;
+        }
+    }
     // level the world: z up
     let up = rot::level_up(&track.cams);
     let m = rot::align_vectors(up, rot::UP);
@@ -226,10 +261,37 @@ pub fn analyze(engine: &Engine, path: &Path, info: &VideoInfo, range: TimeRange,
             sharpness: sharpness[i],
             confidence: track.confidence[i],
             speed: track.speed[i],
+            detail: track.detail[i],
+            stretch: stretch[i],
         })
         .collect();
     ctx.report("video", "Suivi du mouvement de la caméra…", 1.0);
-    Ok(Motion { frames, hfov: hfov_used, hfov_measured: measured, lens })
+    Ok(Motion { frames, hfov: hfov_used, hfov_measured: measured, recorded, lens })
+}
+
+/// Cuts the video where the tracking was lost for long enough (a third of a
+/// second, or a fifth of the picture) that the guess in between is worthless.
+fn stretches(track: &motion::Track, fps: f64) -> Vec<Option<usize>> {
+    let n = track.cams.len();
+    let mut out = vec![Some(0); n];
+    let (mut current, mut i) = (0, 0);
+    while i < n {
+        let end = (i..n).find(|&k| track.confidence[k] > 0.0).unwrap_or(n);
+        if end > i {
+            let moved: f32 = track.speed[i..end].iter().sum();
+            if (end - i) as f64 > fps / 3.0 || moved > 0.2 {
+                out[i..end].fill(None);
+                current += 1;
+            } else {
+                out[i..end].fill(Some(current));
+            }
+        }
+        if end < n {
+            out[end] = Some(current);
+        }
+        i = end + 1;
+    }
+    out
 }
 
 /// Decodes every `every`-th frame as a small grey picture: pixels, sharpness
@@ -372,6 +434,11 @@ impl Sphere {
 
     /// Cells seen by each camera.
     fn footprints(&self, cams: &[M3], lens: &Lens) -> Vec<Vec<u16>> {
+        self.footprints_within(cams, lens, 0.0)
+    }
+
+    /// Cells seen by each camera at least `margin` pixels inside the picture.
+    fn footprints_within(&self, cams: &[M3], lens: &Lens, margin: f64) -> Vec<Vec<u16>> {
         let reach = (lens.corner_angle() + (CELL * 1.5).to_radians()).min(std::f64::consts::PI).cos();
         cams.par_iter()
             .map(|c| {
@@ -379,7 +446,7 @@ impl Sphere {
                 (0..self.dirs.len())
                     .filter(|&k| {
                         let d = self.dirs[k];
-                        rot::dot(d, fwd) >= reach && lens.project(rot::apply(c, d)).is_some_and(|p| lens.inside(p))
+                        rot::dot(d, fwd) >= reach && lens.project(rot::apply(c, d)).is_some_and(|p| p.0 >= margin && p.1 >= margin && p.0 <= lens.w - margin && p.1 <= lens.h - margin)
                     })
                     .map(|k| k as u16)
                     .collect()
@@ -478,6 +545,9 @@ pub fn missed_view(motion: &Motion, sel: &[usize]) -> f64 {
 /// back and forth, pausing, changing speed, sweeping several rows or looking
 /// straight up and down neither leaves gaps nor piles up duplicates. Quick
 /// swings are sampled more densely.
+///
+/// Each stretch of the video ([`FrameStat::stretch`]) is covered on its own:
+/// what it shows compared with the others is only known once they are matched.
 pub fn select(motion: &Motion, opts: SelectOptions) -> Result<Vec<usize>> {
     let frames = &motion.frames;
     if frames.len() < 2 || travel(frames) < 0.3 {
@@ -485,9 +555,21 @@ pub fn select(motion: &Motion, opts: SelectOptions) -> Result<Vec<usize>> {
     }
     let sphere = Sphere::new();
     let fps = sphere.footprints(&motion.cams(), &motion.lens);
+    // the matching moves the frames a little from where they were tracked:
+    // edges that just touch would open
+    let margin = 0.06 * motion.lens.w.min(motion.lens.h);
+    let inner = sphere.footprints_within(&motion.cams(), &motion.lens, margin);
+    let mut stretches: Vec<Vec<usize>> = Vec::new();
+    for i in 0..frames.len() {
+        if let Some(k) = frames[i].stretch {
+            stretches.resize(stretches.len().max(k + 1), vec![]);
+            stretches[k].push(i);
+        }
+    }
     let mut step = opts.step.clamp(0.05, 0.9) as f64;
     loop {
-        let sel = select_coverage(frames, &motion.lens, &sphere, &fps, step);
+        let mut sel: Vec<usize> = stretches.iter().filter(|s| !s.is_empty()).flat_map(|ids| select_coverage(frames, ids, &motion.lens, &sphere, &fps, &inner, step)).collect();
+        sel.sort_unstable();
         if sel.len() <= opts.max_frames.max(2) || step >= 0.85 {
             return Ok(sel);
         }
@@ -495,14 +577,15 @@ pub fn select(motion: &Motion, opts: SelectOptions) -> Result<Vec<usize>> {
     }
 }
 
-fn select_coverage(frames: &[FrameStat], lens: &Lens, sphere: &Sphere, fps: &[Vec<u16>], step: f64) -> Vec<usize> {
-    let n = frames.len();
+/// `ids`: the frames to choose from, in order; `fps`: what each frame shows,
+/// `inner`: the same less a margin.
+fn select_coverage(frames: &[FrameStat], ids: &[usize], lens: &Lens, sphere: &Sphere, fps: &[Vec<u16>], inner: &[Vec<u16>], step: f64) -> Vec<usize> {
     let blurred = motion_blurred(frames);
     let mut cov = Coverage::new(sphere, fps);
     let sharper = |a: usize, b: usize| frames[a].sharpness > frames[b].sharpness;
     // start: sharpest frame while the camera has barely moved
     let still = 0.1 * lens.hfov().min(lens.vfov()).to_radians();
-    let first = (0..n).take_while(|&i| rot::angle_between(&frames[i].cam, &frames[0].cam) < still).fold(0, |b, i| if sharper(i, b) { i } else { b });
+    let first = ids.iter().copied().take_while(|&i| rot::angle_between(&frames[i].cam, &frames[ids[0]].cam) < still).fold(ids[0], |b, i| if sharper(i, b) { i } else { b });
     let mut sel = vec![first];
     cov.mark(first);
     // best candidate since the last kept frame (enough new content, sharpest),
@@ -510,7 +593,7 @@ fn select_coverage(frames: &[FrameStat], lens: &Lens, sphere: &Sphere, fps: &[Ve
     // each with the share of new content it had
     let mut best: Option<(usize, f64)> = None;
     let mut last_small: Option<(usize, f64)> = None;
-    for i in 0..n {
+    for &i in ids {
         if i == first {
             continue;
         }
@@ -566,13 +649,15 @@ fn select_coverage(frames: &[FrameStat], lens: &Lens, sphere: &Sphere, fps: &[Ve
     // rows…): add the frames that show most of what is still missing. Only
     // holes count, not the scalloped edge of what the video saw.
     let mut seen = vec![false; sphere.dirs.len()];
-    fps.iter().flatten().for_each(|&k| seen[k as usize] = true);
-    let near_edge = sphere.near_unseen(&seen, 3);
+    ids.iter().flat_map(|&i| &fps[i]).for_each(|&k| seen[k as usize] = true);
+    let mut cov = Coverage::new(sphere, inner);
+    sel.iter().for_each(|&i| cov.mark(i));
+    let near_edge = sphere.near_unseen(&seen, 5);
     let sphere_area: f64 = sphere.area.iter().map(|&a| a as f64).sum();
     for _ in 0..40 {
-        let gains: Vec<f64> = (0..n)
-            .into_par_iter()
-            .map(|i| fps[i].iter().filter(|&&k| !cov.covered[k as usize] && !near_edge[k as usize]).map(|&k| sphere.area[k as usize] as f64).sum())
+        let gains: Vec<f64> = ids
+            .par_iter()
+            .map(|&i| inner[i].iter().filter(|&&k| !cov.covered[k as usize] && !near_edge[k as usize]).map(|&k| sphere.area[k as usize] as f64).sum())
             .collect();
         let top = gains.iter().copied().fold(0.0, f64::max);
         // 0.02 % of the sphere: a 3° patch
@@ -580,7 +665,7 @@ fn select_coverage(frames: &[FrameStat], lens: &Lens, sphere: &Sphere, fps: &[Ve
             break;
         }
         // the sharpest of the frames that bring nearly as much
-        let pick = (0..n).filter(|&i| gains[i] >= 0.8 * top).fold(None, |b: Option<usize>, i| match b {
+        let pick = ids.iter().zip(&gains).filter(|(_, &g)| g >= 0.8 * top).map(|(&i, _)| i).fold(None, |b: Option<usize>, i| match b {
             Some(b) if !sharper(i, b) => Some(b),
             _ => Some(i),
         });
@@ -773,9 +858,11 @@ mod tests {
                 sharpness: 100.0 + (i % 7) as f32,
                 confidence: 1.0,
                 speed: if i == 0 { 0.0 } else { (rot::angle_between(&cams[i], &cams[i - 1]) * lens.f / lens.w) as f32 },
+                detail: 15,
+                stretch: Some(0),
             })
             .collect();
-        Motion { frames, hfov: lens.hfov(), hfov_measured: false, lens }
+        Motion { frames, hfov: lens.hfov(), hfov_measured: false, recorded: false, lens }
     }
 
     fn yaw(m: &Motion, i: usize) -> f64 {
@@ -858,5 +945,25 @@ mod tests {
         assert!(sel.len() >= 12 && sel.len() <= 60, "{}", sel.len());
         // the sky and the ground are both there
         assert!(sel.iter().any(|&i| m.hugin(i)[1] > 70.0) && sel.iter().any(|&i| m.hugin(i)[1] < -70.0));
+    }
+
+    #[test]
+    fn lost_frames_cut_the_video_in_stretches() {
+        // 100 frames right, lost for 2 s in the sky, then 100 frames somewhere
+        let path: Vec<(f64, f64, f64)> = (0..260).map(|i| (i as f64 * 1.2, 0.0, 0.0)).collect();
+        let mut m = sweep(&path, lens());
+        let confidence: Vec<f32> = (0..260).map(|i| if (100..160).contains(&i) || i == 50 { 0.0 } else { 1.0 }).collect();
+        let track = motion::Track { cams: m.cams(), confidence, speed: m.frames.iter().map(|f| f.speed).collect(), detail: vec![15; 260] };
+        let s = stretches(&track, 30.0);
+        assert_eq!((s[50], s[99], s[130], s[160], s[259]), (Some(0), Some(0), None, Some(1), Some(1)));
+        for (f, s) in m.frames.iter_mut().zip(&s) {
+            f.stretch = *s;
+        }
+        let sel = select(&m, SelectOptions::default()).unwrap();
+        assert!(sel.iter().all(|i| !(100..160).contains(i)), "a lost frame was kept: {sel:?}");
+        // each stretch is covered whole
+        for (a, b) in [(0, 99), (160, 259)] {
+            assert!(sel.iter().any(|&i| i >= a && i < a + 15) && sel.iter().any(|&i| i <= b && i > b - 15), "{sel:?}");
+        }
     }
 }

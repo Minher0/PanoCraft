@@ -59,13 +59,14 @@ fn run() -> Result<()> {
             let blur = panocore::video::motion_blurred(&m.frames);
             let lost = m.frames.iter().filter(|f| f.confidence == 0.0).count();
             println!(
-                "{} images analysées, {} retenues, déplacement total {:.2} largeurs, champ horizontal {:.1}° ({}), suivi perdu sur {} images",
+                "{} images analysées, {} retenues, déplacement total {:.2} largeurs, champ horizontal {:.1}° ({}), suivi perdu sur {} images, orientation enregistrée par la caméra : {}",
                 m.frames.len(),
                 sel.len(),
                 panocore::video::travel(&m.frames),
                 m.hfov,
                 if m.hfov_measured { "mesuré" } else { "supposé" },
-                lost
+                lost,
+                if m.recorded { "oui" } else { "non" }
             );
             // --frames 0,360,…: orientation of given frames instead of the selection
             let listed: Option<Vec<usize>> = args.iter().position(|a| a == "--frames").and_then(|i| args.get(i + 1)).map(|v| {

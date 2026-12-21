@@ -248,6 +248,11 @@ pub struct Project {
     video_lens: Option<(f64, Lens)>,
     /// Video: time (s) and tracking segment of each extracted frame.
     frame_times: Option<(Vec<f64>, Vec<usize>)>,
+    /// Video: stretch of each extracted frame, and whether the camera itself
+    /// recorded the orientations.
+    stretches: Option<(Vec<Option<usize>>, bool)>,
+    /// Video: extracted frames of plain sky, that nothing can match.
+    plain: Vec<usize>,
     /// Video: extracted frames taken during a quick swing (motion blur).
     blurred: Option<Vec<bool>>,
     revision: AtomicUsize,
@@ -284,7 +289,7 @@ impl Project {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         let dir = work_root().join(format!("p{stamp}-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).with_context(|| format!("création de {}", dir.display()))?;
-        Ok(Project { dir, source, images: vec![], proxies: vec![], aligned: None, view: View::default(), current: None, info: None, align_info: None, initial: None, video_lens: None, frame_times: None, blurred: None, revision: AtomicUsize::new(0) })
+        Ok(Project { dir, source, images: vec![], proxies: vec![], aligned: None, view: View::default(), current: None, info: None, align_info: None, initial: None, video_lens: None, frame_times: None, stretches: None, plain: vec![], blurred: None, revision: AtomicUsize::new(0) })
     }
 
     fn rev(&self) -> usize {
@@ -331,13 +336,15 @@ impl Project {
                 let mut segments = Vec::with_capacity(sel.len());
                 let mut seg = 0;
                 for (k, &i) in sel.iter().enumerate() {
-                    if k > 0 && motion.frames[sel[k - 1] + 1..=i].iter().any(|f| f.confidence == 0.0) {
+                    if k > 0 && !motion.recorded && motion.frames[sel[k - 1] + 1..=i].iter().any(|f| f.confidence == 0.0) {
                         seg += 1;
                     }
                     segments.push(seg);
                 }
                 let t: Vec<f64> = sel.iter().map(|&i| { let f = &motion.frames[i]; if f.time.is_finite() { f.time } else { f.index as f64 / info.fps.max(1.0) } }).collect();
                 self.frame_times = (frames.len() == sel.len()).then_some((t, segments));
+                self.stretches = (frames.len() == sel.len()).then(|| (sel.iter().map(|&i| motion.frames[i].stretch).collect(), motion.recorded));
+                self.plain = if frames.len() == sel.len() { (0..sel.len()).filter(|&k| motion.frames[sel[k]].plain()).collect() } else { vec![] };
                 frames
             }
         };
@@ -372,11 +379,12 @@ impl Project {
         };
         let initial = if sequential { self.initial.clone() } else { None };
         let unreliable: Vec<usize> = match (&self.blurred, sequential) {
-            (Some(b), true) => (0..b.len()).filter(|&i| b[i]).collect(),
+            (Some(b), true) => (0..b.len()).filter(|&i| b[i] || self.plain.contains(&i)).collect(),
             _ => vec![],
         };
         let (times, segments) = if sequential { self.frame_times.clone().unwrap_or_default() } else { Default::default() };
-        let opts = AlignOptions { sequential, lens: settings.lens, hfov, celeste: true, initial, unreliable, times, segments };
+        let (stretches, recorded) = if sequential { self.stretches.clone().unwrap_or_default() } else { Default::default() };
+        let opts = AlignOptions { sequential, lens: settings.lens, hfov, celeste: true, initial, unreliable, times, segments, stretches, recorded };
         let (pto, mut info) = align::align(engine, &self.dir.join("align"), &self.images, &opts, ctx)?;
         // video: blurred frames already shown by sharp ones are not rendered
         if let (Some((_, lens)), Some(blur)) = (&self.video_lens, &self.blurred) {
@@ -388,6 +396,10 @@ impl Project {
             if skip.len() < info.used_images.len() {
                 info.used_images.retain(|i| !skip.contains(i));
             }
+        }
+        if recorded {
+            // plain sky a few degrees off shows nowhere: not worth a warning
+            info.approx_images.retain(|i| !self.plain.contains(i));
         }
         self.aligned = Some(pto.clone());
         self.current = Some(pto);
