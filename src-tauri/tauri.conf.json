@@ -35,6 +35,9 @@
     "active": true,
     "targets": ["nsis"],
     "category": "Photography",
+    "fileAssociations": [
+      { "ext": ["panocraft"], "name": "PanoCraft.Project", "description": "Projet PanoCraft", "role": "Editor", "mimeType": "application/x-panocraft" }
+    ],
     "shortDescription": "Assemblage de panoramas photo et vidéo",
     "longDescription": "PanoCraft assemble automatiquement vos photos et vidéos en panoramas (y compris sphères 360°) grâce au moteur open source Hugin.",
     "copyright": "PanoCraft contributors – GPL-3.0-or-later. Moteur : Hugin, enblend (GPL).",

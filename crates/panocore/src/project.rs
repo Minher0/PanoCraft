@@ -264,6 +264,16 @@ pub struct Project {
     revision: AtomicUsize,
 }
 
+/// See [`Project::assembled`].
+pub(crate) struct Assembled<'a> {
+    pub proxies: &'a [(String, f64)],
+    pub aligned: &'a Path,
+    pub current: &'a Path,
+    pub info: &'a PanoInfo,
+    pub align_info: &'a PanoInfo,
+    pub sphere: Option<&'a Sphere>,
+}
+
 /// Horizontal field of view chosen for a video (no EXIF in videos): None to
 /// measure it from the motion.
 fn video_hfov(settings: &StitchSettings, info: &VideoInfo) -> Option<f64> {
@@ -292,10 +302,37 @@ impl Project {
             photos.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
             Source::Photos { files: photos }
         };
+        Project::empty(source)
+    }
+
+    /// A project with its working folder, nothing done yet.
+    pub(crate) fn empty(source: Source) -> Result<Project> {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         let dir = work_root().join(format!("p{stamp}-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).with_context(|| format!("création de {}", dir.display()))?;
         Ok(Project { dir, source, images: vec![], proxies: vec![], aligned: None, view: View::default(), current: None, info: None, align_info: None, initial: None, video_lens: None, frame_times: None, stretches: None, plain: vec![], blurred: None, sphere: None, revision: AtomicUsize::new(0) })
+    }
+
+    /// What makes an assembled panorama, to save it.
+    pub(crate) fn assembled(&self) -> Option<Assembled<'_>> {
+        Some(Assembled { proxies: &self.proxies, aligned: self.aligned.as_deref()?, current: self.current.as_deref()?, info: self.info.as_ref()?, align_info: self.align_info.as_ref()?, sphere: self.sphere.as_ref() })
+    }
+
+    /// The panorama of a saved project.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn restore(&mut self, images: Vec<PathBuf>, proxies: Vec<(String, f64)>, aligned: PathBuf, current: PathBuf, view: View, info: PanoInfo, align_info: PanoInfo, sphere: Option<Sphere>) {
+        self.images = images;
+        self.proxies = proxies;
+        self.aligned = Some(aligned);
+        self.current = Some(current);
+        self.view = view;
+        self.info = Some(info);
+        self.align_info = Some(align_info);
+        self.sphere = sphere;
+    }
+
+    pub(crate) fn sphere_dir(&self) -> PathBuf {
+        self.dir.join("sphere")
     }
 
     fn rev(&self) -> usize {
@@ -499,14 +536,14 @@ impl Project {
         let info = self.align_info.clone().ok_or_else(|| anyhow!("panorama non assemblé"))?;
         let aligned = Pto::load(self.aligned.as_ref().ok_or_else(|| anyhow!("panorama non assemblé"))?)?;
         let pto = aligned.with_proxies(&self.proxies);
-        self.sphere = Some(Sphere::build(engine, &self.dir.join("sphere"), &pto, &info.used_images, info.hfov, info.vfov, max_width, ctx)?);
+        self.sphere = Some(Sphere::build(engine, &self.sphere_dir(), &pto, &info.used_images, info.hfov, info.vfov, max_width, ctx)?);
         Ok(())
     }
 
     fn preview_image(&self, engine: &Engine, pto: &Pto, is360: bool, ctx: &JobCtx) -> Result<RgbaImage> {
         if let (Some(s), Some(aligned)) = (&self.sphere, &self.aligned) {
             ctx.report("preview", "Calcul de l'aperçu…", 0.0);
-            match Pto::load(aligned).and_then(|a| s.show(engine, &self.dir.join("sphere"), &a, pto, ctx)) {
+            match Pto::load(aligned).and_then(|a| s.show(engine, &self.sphere_dir(), &a, pto, ctx)) {
                 Ok(img) => return Ok(img),
                 Err(e) if crate::job::is_cancelled(&e) => return Err(e),
                 Err(_) => {} // from the images, then

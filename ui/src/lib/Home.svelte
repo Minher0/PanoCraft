@@ -1,7 +1,7 @@
 <script lang="ts">
   import { inTauri, type AppStatus } from "./api";
 
-  let { status, dragOver, onOpen }: { status: AppStatus | null; dragOver: boolean; onOpen: (paths: string[]) => void } = $props();
+  let { status, dragOver, onOpen, onOpenProject }: { status: AppStatus | null; dragOver: boolean; onOpen: (paths: string[]) => void; onOpenProject: () => void } = $props();
 
   const missing = $derived(status ? status.tools.filter((t) => !t.found).map((t) => t.name) : []);
 
@@ -22,22 +22,11 @@
 
 <section class="home">
   <button class="drop" class:over={dragOver} onclick={choose}>
-    <svg class="art" viewBox="0 0 220 90" aria-hidden="true">
-      <defs>
-        <linearGradient id="g" x1="0" x2="1">
-          <stop offset="0" stop-color="#5aa8ff" />
-          <stop offset="1" stop-color="#f0a35e" />
-        </linearGradient>
-      </defs>
-      <path d="M10 70 Q110 20 210 70" fill="none" stroke="url(#g)" stroke-width="6" stroke-linecap="round" />
-      {#each [0, 1, 2, 3] as i}
-        <rect x={22 + i * 46} y={44 - Math.sin(((i + 0.5) / 4) * Math.PI) * 22} width="40" height="30" rx="6" fill="none" stroke="currentColor" stroke-opacity="0.55" stroke-width="2" />
-      {/each}
-    </svg>
     <h1>Glissez vos photos ou une vidéo</h1>
     <p class="muted">JPEG, PNG, TIFF · MP4, MOV… · un dossier fonctionne aussi</p>
     <span class="btn primary large">Choisir des fichiers</span>
   </button>
+  <button class="btn ghost" onclick={onOpenProject}>Ouvrir un projet PanoCraft…</button>
 
   <div class="tips muted">
     <div><strong>Photos</strong> faites en tournant sur vous-même, avec ~30 % de recouvrement.</div>
@@ -88,12 +77,6 @@
     border-color: var(--primary);
     background: var(--primary-container);
     transform: scale(1.015);
-  }
-  .art {
-    width: 220px;
-    height: 90px;
-    color: var(--on-surface);
-    margin-bottom: var(--s-2);
   }
   h1 {
     font-size: 26px;

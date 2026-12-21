@@ -1,32 +1,29 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { api, fileUrl, inTauri, type AppStatus, type ExportResult, type FillMode, type FillPreview, type Format, type NRect, type Preview, type Projection, type StitchOutcome, type View } from "./api";
+  import { api, fileUrl, inTauri, pickSave, type AppStatus, type ExportResult, type FillMode, type Format, type NRect, type Preview, type Projection, type View } from "./api";
   import CropOverlay from "./CropOverlay.svelte";
-  import type { BusyState, Runner } from "./types";
+  import type { CropPreset, Doc, Edit } from "./doc.svelte";
 
-  let {
-    outcome,
-    status,
-    run,
-    busy,
-    baseName = "panorama",
-    onStatus,
-  }: { outcome: StitchOutcome; status: AppStatus | null; run: Runner; busy: BusyState | null; baseName?: string; onStatus: (s: AppStatus) => void } = $props();
+  let { doc, status, onStatus }: { doc: Doc; status: AppStatus | null; onStatus: (s: AppStatus) => void } = $props();
 
   // --- panorama state --------------------------------------------------------
-  let preview = $state<Preview>(untrack(() => outcome.preview));
-  let view = $state<View>({ projection: "auto", yaw: 0, pitch: 0, roll: 0 });
-  let tab = $state<"projection" | "crop" | "export">("projection");
-  let crop = $state<NRect>(untrack(() => outcome.preview.autocrop));
-  let cropPreset = $state<"auto" | "bounds" | "custom">("auto");
+  // (this component only exists while the document has an assembled panorama)
+  const edit = $derived(doc.edit as Edit);
+  const preview = $derived(doc.preview as Preview);
+  const busy = $derived(doc.busy);
   const info = $derived(preview.info);
-  const base = untrack(() => outcome.info);
+  const base = $derived(doc.outcome!.info);
 
   // --- displayed image (kept until the next one is decoded: no flash) -------
-  let shown = $state({ path: untrack(() => outcome.preview.path), w: untrack(() => outcome.preview.width), h: untrack(() => outcome.preview.height) });
-  let incoming = $state<{ path: string; w: number; h: number } | null>(null);
+  type Shift = { dx: number; dy: number };
+  /** `at`: the drags it already contains, all added up since the start. */
+  type Picture = { path: string; w: number; h: number; at: Shift };
+  let computedAt: Shift = { dx: 0, dy: 0 };
+  const pictureOf = (p: Preview): Picture => ({ path: p.path, w: p.width, h: p.height, at: computedAt });
+  let shown = $state<Picture>(untrack(() => pictureOf(preview)));
+  let incoming = $state<Picture | null>(null);
   $effect(() => {
-    if (preview.path !== untrack(() => shown.path)) incoming = { path: preview.path, w: preview.width, h: preview.height };
+    if (preview.path !== untrack(() => shown.path)) incoming = pictureOf(preview);
   });
 
   let stageW = $state(0);
@@ -58,55 +55,89 @@
 
   const viewBusy = $derived(!!busy && !busy.modal);
 
+  // The view asked last is computed as soon as the one under way is ready:
+  // the user never has to wait before moving the picture again.
+  let wanted: { view: View; at: Shift } | null = null;
+  let applying = false;
   async function applyView(v: View) {
-    const prev = view;
-    view = v;
-    fillPreview = null;
-    const p = await run("Mise à jour de l'aperçu…", () => api.setView(v), { modal: false, cancellable: false });
-    if (p) {
-      preview = p;
-      crop = p.autocrop;
-      cropPreset = "auto";
-    } else {
-      view = prev;
-      drag = { dx: 0, dy: 0 };
+    let good = applying ? null : $state.snapshot(edit.view);
+    edit.view = v;
+    wanted = { view: v, at: { ...counted } };
+    fillAsked++;
+    doc.fillPreview = null;
+    doc.dirty = true;
+    if (applying) return;
+    applying = true;
+    try {
+      while (wanted) {
+        const { view, at } = wanted;
+        wanted = null;
+        const p = await doc.run("Calcul de l'aperçu…", () => api.setView(doc.id, view), { modal: false, cancellable: false });
+        if (p) {
+          good = view;
+          computedAt = at;
+          doc.preview = p;
+          // same framing on the new picture; a hand-drawn frame means nothing there
+          if (edit.cropPreset === "custom" || (edit.cropPreset === "filled" && !hasInner(p))) edit.cropPreset = "auto";
+          edit.crop = frame(p, edit.cropPreset);
+        } else if (!wanted) {
+          if (good) edit.view = good;
+          moved = counted = { ...(incoming ?? shown).at };
+        }
+      }
+    } finally {
+      applying = false;
     }
   }
 
   // --- drag to re-orient -------------------------------------------------------
-  let drag = $state({ dx: 0, dy: 0 });
+  /** All the drags since the start, and those already counted in the view asked. */
+  let moved = $state<Shift>({ dx: 0, dy: 0 });
+  let counted: Shift = { dx: 0, dy: 0 };
+  /** What the picture on screen does not contain yet. */
+  const drag = $derived({ dx: moved.dx - shown.at.dx, dy: moved.dy - shown.at.dy });
   let dragStart = $state<{ x: number; y: number; id: number } | null>(null);
-  const wrapH = $derived(info.is360 && (view.projection === "auto" || view.projection === "cylindrical" || view.projection === "spherical"));
+  const wrapH = $derived(info.is360 && (edit.view.projection === "auto" || edit.view.projection === "cylindrical" || edit.view.projection === "spherical"));
 
   function down(e: PointerEvent) {
-    if (tab !== "projection" || viewBusy || e.button !== 0) return;
-    dragStart = { x: e.clientX - drag.dx, y: e.clientY - drag.dy, id: e.pointerId };
+    if (edit.tab !== "projection" || busy?.modal || e.button !== 0) return;
+    dragStart = { x: e.clientX - moved.dx, y: e.clientY - moved.dy, id: e.pointerId };
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   }
   function move(e: PointerEvent) {
     if (!dragStart || e.pointerId !== dragStart.id) return;
-    drag = { dx: e.clientX - dragStart.x, dy: e.clientY - dragStart.y };
+    moved = { dx: e.clientX - dragStart.x, dy: e.clientY - dragStart.y };
   }
   function up(e: PointerEvent) {
     if (!dragStart || e.pointerId !== dragStart.id) return;
     dragStart = null;
-    const { dx, dy } = drag;
+    const [dx, dy] = [moved.dx - counted.dx, moved.dy - counted.dy];
     if (Math.hypot(dx, dy) < 3) {
-      drag = { dx: 0, dy: 0 };
+      moved = { ...counted };
       return;
     }
+    counted = { ...moved };
     const dYaw = (dx / disp.w) * info.hfov;
     const dPitch = (-dy / disp.h) * info.vfov;
-    applyView({ ...view, yaw: view.yaw + dYaw, pitch: Math.max(-90, Math.min(90, view.pitch + dPitch)) });
+    const v = edit.view;
+    applyView({ ...v, yaw: v.yaw + dYaw, pitch: Math.max(-90, Math.min(90, v.pitch + dPitch)) });
+  }
+  /** Arrow keys: same as dragging, 5 degrees at a time. */
+  function keys(e: KeyboardEvent) {
+    if (edit.tab !== "projection" || busy?.modal) return;
+    const step: Record<string, [number, number]> = { ArrowLeft: [-5, 0], ArrowRight: [5, 0], ArrowUp: [0, 5], ArrowDown: [0, -5] };
+    const d = step[e.key];
+    if (!d) return;
+    e.preventDefault();
+    applyView({ ...edit.view, yaw: edit.view.yaw + d[0], pitch: Math.max(-90, Math.min(90, edit.view.pitch + d[1])) });
   }
   function swapped() {
     if (!incoming) return;
     shown = incoming;
     incoming = null;
-    drag = { dx: 0, dy: 0 };
   }
 
-  const rotated = $derived(Math.abs(view.yaw) + Math.abs(view.pitch) + Math.abs(view.roll) > 0.01);
+  const rotated = $derived(Math.abs(edit.view.yaw) + Math.abs(edit.view.pitch) + Math.abs(edit.view.roll) > 0.01);
 
   // --- crop & completion -----------------------------------------------------
   // coverage mask computed by the engine (reading the preview's pixels from a
@@ -118,10 +149,11 @@
     return { data, w: preview.mask_width, h: preview.mask_height };
   });
 
+  /** Share of the frame that is empty; cells only partly in the frame are not counted. */
   function computeHoles(r: NRect): number {
     const { data, w, h } = mask;
-    const x0 = Math.floor(r.x * w), x1 = Math.min(w, Math.ceil((r.x + r.w) * w));
-    const y0 = Math.floor(r.y * h), y1 = Math.min(h, Math.ceil((r.y + r.h) * h));
+    const x0 = Math.ceil(r.x * w - 0.01), x1 = Math.min(w, Math.floor((r.x + r.w) * w + 0.01));
+    const y0 = Math.ceil(r.y * h - 0.01), y1 = Math.min(h, Math.floor((r.y + r.h) * h + 0.01));
     let holes = 0, n = 0;
     for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
       n++;
@@ -129,76 +161,81 @@
     }
     return n ? holes / n : 0;
   }
-  const holeShare = $derived(computeHoles(crop));
-  const hasHoles = $derived(holeShare > 0.0005);
+  const holeShare = $derived(computeHoles(edit.crop));
+  const hasHoles = $derived(holeShare > 0);
+  const fillActive = $derived(edit.fillOn && hasHoles);
+  const percent = (v: number) => (v < 0.01 ? "moins de 1" : String(Math.round(v * 100)));
 
-  let fillOn = $state(false);
-  let fillMode = $state<FillMode>(untrack(() => (status?.ai_runtime ? "ai" : "fast")));
-  let fillPreview = $state<FillPreview | null>(null);
-  const fillActive = $derived(fillOn && hasHoles);
+  /** Holes in the middle of the picture reduce the largest full rectangle. */
+  const hasInner = (p: Preview) => p.autocrop_filled.w * p.autocrop_filled.h > p.autocrop.w * p.autocrop.h * 1.001;
+  const inner = $derived(hasInner(preview));
+  const frame = (p: Preview, preset: CropPreset): NRect => (preset === "bounds" ? p.bounds : preset === "filled" ? p.autocrop_filled : p.autocrop);
 
-  function setPreset(p: "auto" | "bounds") {
-    cropPreset = p;
-    crop = p === "auto" ? preview.autocrop : preview.bounds;
-    if (p === "bounds") fillOn = true;
+  function setPreset(p: "auto" | "filled" | "bounds") {
+    edit.cropPreset = p;
+    edit.crop = frame(preview, p);
+    if (p !== "auto") edit.fillOn = true;
+    changed();
+  }
+  function changed() {
+    doc.dirty = true;
     refreshFill();
   }
 
   let fillTimer: ReturnType<typeof setTimeout> | undefined;
+  let fillAsked = 0;
   function refreshFill() {
-    fillPreview = null;
+    const mine = ++fillAsked;
+    doc.fillPreview = null;
     clearTimeout(fillTimer);
-    if (!fillOn) return;
+    if (!edit.fillOn) return;
     fillTimer = setTimeout(async () => {
-      if (!fillActive || busy) return;
-      const needsDownload = fillMode === "ai" && !status?.ai_model;
-      const r = await run(needsDownload ? "Téléchargement du modèle IA…" : "Complétion des bords…", () => api.previewFill($state.snapshot(crop), fillMode), { modal: needsDownload });
+      if (!fillActive) return;
+      // the frame changed during another computation: once it is over
+      if (busy) return refreshFill();
+      const needsDownload = edit.fillMode === "ai" && !status?.ai_model;
+      const r = await doc.run(needsDownload ? "Téléchargement du modèle IA…" : "Remplissage des zones vides…", () => api.previewFill(doc.id, $state.snapshot(edit.crop), edit.fillMode), { modal: needsDownload });
       if (r) {
-        fillPreview = r;
+        // not if the frame or the view changed meanwhile
+        if (mine === fillAsked) doc.fillPreview = r;
         if (needsDownload && status) onStatus({ ...status, ai_model: true });
       }
     }, 350);
   }
+  $effect(() => () => clearTimeout(fillTimer));
+  $effect(() => {
+    if (status && !status.ai_runtime && untrack(() => edit.fillMode) === "ai") edit.fillMode = "fast";
+  });
 
   // --- export ------------------------------------------------------------------
-  let format = $state<Format>("jpeg");
-  let quality = $state(92);
-  let scale = $state(1);
   let fullSize = $state<[number, number]>([0, 0]);
-  let lastExport = $state<ExportResult | null>(null);
   $effect(() => {
     void preview.path;
-    api.fullSize().then((s) => (fullSize = s));
+    api.fullSize(doc.id).then((s) => (fullSize = s)).catch(() => {});
   });
-  const outW = $derived(Math.round(fullSize[0] * scale * crop.w));
-  const outH = $derived(Math.round(fullSize[1] * scale * crop.h));
-  const tooBigJpeg = $derived(format === "jpeg" && Math.max(outW, outH) > 65535);
+  const outW = $derived(Math.round(fullSize[0] * edit.scale * edit.crop.w));
+  const outH = $derived(Math.round(fullSize[1] * edit.scale * edit.crop.h));
+  const tooBigJpeg = $derived(edit.format === "jpeg" && Math.max(outW, outH) > 65535);
   const mp = $derived(((outW * outH) / 1e6).toFixed(1));
+  const lastExport = $derived<ExportResult | null>(doc.lastExport);
 
   async function doExport() {
+    const { format, quality, scale } = edit;
     const ext = format === "jpeg" ? "jpg" : format === "png" ? "png" : "tif";
-    let path = `${baseName}_panorama.${ext}`;
-    const testPath = (window as unknown as { __PANOCRAFT_TEST_SAVE__?: string }).__PANOCRAFT_TEST_SAVE__;
-    if (testPath) path = testPath;
-    else if (inTauri) {
-      const { save } = await import("@tauri-apps/plugin-dialog");
-      const p = await save({ title: "Enregistrer le panorama", defaultPath: path, filters: [{ name: format.toUpperCase(), extensions: [ext] }] });
-      if (!p) return;
-      path = p;
-    }
-    const fill: FillMode = fillActive ? fillMode : "none";
-    const r = await run("Rendu en pleine résolution…", () => api.export({ path, format, jpeg_quality: quality, scale, crop: $state.snapshot(crop), fill }));
+    const path = await pickSave("Enregistrer le panorama", `${doc.baseName}_panorama.${ext}`, format.toUpperCase(), ext);
+    if (!path) return;
+    const fill: FillMode = fillActive ? edit.fillMode : "none";
+    const crop = $state.snapshot(edit.crop);
+    const r = await doc.run("Rendu en pleine résolution…", () => api.export(doc.id, { path, format, jpeg_quality: quality, scale, crop, fill }), { plan: fill === "none" ? "export" : "exportFill" });
     if (r) {
-      lastExport = r;
+      doc.lastExport = r;
       if (fill === "ai" && status && !status.ai_model) onStatus({ ...status, ai_model: true });
     }
   }
 
   async function saveHugin() {
-    if (!inTauri) return;
-    const { save } = await import("@tauri-apps/plugin-dialog");
-    const p = await save({ title: "Projet Hugin", defaultPath: `${baseName}.pto`, filters: [{ name: "Projet Hugin", extensions: ["pto"] }] });
-    if (p) await run("Enregistrement du projet…", () => api.saveHuginProject(p), { cancellable: false });
+    const p = await pickSave("Projet Hugin", `${doc.baseName}.pto`, "Projet Hugin", "pto");
+    if (p) await doc.run("Enregistrement du projet…", () => api.saveHuginProject(doc.id, p), { cancellable: false });
   }
 
   async function reveal(path: string) {
@@ -211,18 +248,20 @@
 </script>
 
 <section class="editor">
-  <div class="stage" bind:clientWidth={stageW} bind:clientHeight={stageH} class:dragging={!!dragStart} class:grab={tab === "projection"} onpointerdown={down} onpointermove={move} onpointerup={up} onpointercancel={up} role="application" aria-label="Aperçu du panorama">
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+  <div class="stage" bind:clientWidth={stageW} bind:clientHeight={stageH} class:dragging={!!dragStart} class:grab={edit.tab === "projection"} onpointerdown={down} onpointermove={move} onpointerup={up} onpointercancel={up} onkeydown={keys} role="application" tabindex="0" aria-label="Aperçu du panorama (flèches pour le réorienter)">
     <div class="pano" class:wrap={wrapH} style:left="{disp.x}px" style:top="{disp.y}px" style:width="{disp.w}px" style:height="{disp.h}px" style:--img="url('{fileUrl(shown.path)}')" style:--dx="{drag.dx}px" style:--dy="{drag.dy}px" class:dim={viewBusy}></div>
     {#if incoming}
       <img class="loader" src={fileUrl(incoming.path)} alt="" onload={swapped} onerror={swapped} />
     {/if}
 
-    {#if fillActive && fillPreview && tab !== "projection"}
+    {#if fillActive && doc.fillPreview && edit.tab !== "projection"}
+      {@const fillPreview = doc.fillPreview}
       <img class="fill" src={fileUrl(fillPreview.path)} alt="" style:left="{disp.x + fillPreview.crop.x * disp.w}px" style:top="{disp.y + fillPreview.crop.y * disp.h}px" style:width="{fillPreview.crop.w * disp.w}px" style:height="{fillPreview.crop.h * disp.h}px" />
     {/if}
 
-    {#if tab !== "projection"}
-      <CropOverlay {disp} bind:crop onchange={() => { cropPreset = "custom"; refreshFill(); }} />
+    {#if edit.tab !== "projection"}
+      <CropOverlay {disp} bind:crop={edit.crop} onchange={() => { edit.cropPreset = "custom"; changed(); }} />
     {/if}
 
     <div class="chips">
@@ -236,86 +275,91 @@
         <span class="chip warn" title="Ces images ne recouvrent pas les autres et ont été écartées">{info.unconnected_images.length} image(s) non reliée(s)</span>
       {/if}
     </div>
-    {#if tab === "projection" && !viewBusy}
+    {#if edit.tab === "projection"}
       <div class="hint chip">Glissez l'image pour la réorienter</div>
     {/if}
-  {#if lastExport}
+    {#if lastExport}
       <div class="done" role="status">
         <div>
           <strong>Panorama enregistré</strong>
           <div class="muted small">{lastExport.width} × {lastExport.height} px · {lastExport.path.split(/[\\/]/).pop()}</div>
         </div>
         <button class="btn" onclick={() => reveal(lastExport!.path)}>Afficher dans le dossier</button>
-        <button class="btn ghost" onclick={() => (lastExport = null)} aria-label="Fermer">✕</button>
+        <button class="btn ghost" onclick={() => (doc.lastExport = null)} aria-label="Fermer">✕</button>
       </div>
     {/if}
     {#if viewBusy && busy}
       <div class="inline-busy" aria-live="polite">
         <div class="track"><div class="bar" style:transform="scaleX({Math.max(0.04, busy.progress)})"></div></div>
-        <span class="chip">{busy.label}</span>
+        <span class="chip">{busy.label} {busy.detail}</span>
       </div>
     {/if}
   </div>
 
   <footer>
     <div class="segmented tabs" role="tablist">
-      <button role="tab" aria-selected={tab === "projection"} class:on={tab === "projection"} onclick={() => (tab = "projection")}>Projection</button>
-      <button role="tab" aria-selected={tab === "crop"} class:on={tab === "crop"} onclick={() => { tab = "crop"; refreshFill(); }}>Recadrage</button>
-      <button role="tab" aria-selected={tab === "export"} class:on={tab === "export"} onclick={() => (tab = "export")}>Exporter</button>
+      <button role="tab" aria-selected={edit.tab === "projection"} class:on={edit.tab === "projection"} onclick={() => (edit.tab = "projection")}>Projection</button>
+      <button role="tab" aria-selected={edit.tab === "crop"} class:on={edit.tab === "crop"} onclick={() => { edit.tab = "crop"; if (!doc.fillPreview) refreshFill(); }}>Recadrage</button>
+      <button role="tab" aria-selected={edit.tab === "export"} class:on={edit.tab === "export"} onclick={() => (edit.tab = "export")}>Exporter</button>
     </div>
 
     <div class="panel">
-      {#if tab === "projection"}
+      {#if edit.tab === "projection"}
         <div class="segmented">
           {#each projections as [id, label]}
-            <button aria-pressed={view.projection === id} class:on={view.projection === id} disabled={viewBusy} onclick={() => applyView({ ...view, projection: id })}>{label}</button>
+            <button aria-pressed={edit.view.projection === id} class:on={edit.view.projection === id} onclick={() => applyView({ ...edit.view, projection: id })}>{label}</button>
           {/each}
         </div>
         <div class="group">
           <span class="muted small">Inclinaison</span>
-          <button class="btn ghost icon" title="Pivoter de -1°" disabled={viewBusy} onclick={() => applyView({ ...view, roll: view.roll - 1 })}>⟲</button>
-          <button class="btn ghost icon" title="Pivoter de +1°" disabled={viewBusy} onclick={() => applyView({ ...view, roll: view.roll + 1 })}>⟳</button>
+          <button class="btn ghost icon" title="Pivoter de -1°" onclick={() => applyView({ ...edit.view, roll: edit.view.roll - 1 })}>⟲</button>
+          <button class="btn ghost icon" title="Pivoter de +1°" onclick={() => applyView({ ...edit.view, roll: edit.view.roll + 1 })}>⟳</button>
           {#if rotated}
-            <button class="btn ghost" disabled={viewBusy} onclick={() => applyView({ ...view, yaw: 0, pitch: 0, roll: 0 })}>Réinitialiser</button>
+            <button class="btn ghost" onclick={() => applyView({ ...edit.view, yaw: 0, pitch: 0, roll: 0 })}>Réinitialiser</button>
           {/if}
         </div>
-      {:else if tab === "crop"}
+      {:else if edit.tab === "crop"}
         <div class="segmented">
-          <button aria-pressed={cropPreset === "auto"} class:on={cropPreset === "auto"} onclick={() => setPreset("auto")}>Sans vide</button>
-          <button aria-pressed={cropPreset === "bounds"} class:on={cropPreset === "bounds"} onclick={() => setPreset("bounds")}>Tout le contenu</button>
-          <button aria-pressed={cropPreset === "custom"} class:on={cropPreset === "custom"} disabled>Libre</button>
+          <button aria-pressed={edit.cropPreset === "auto"} class:on={edit.cropPreset === "auto"} onclick={() => setPreset("auto")} title="Le plus grand cadre sans zone vide">Sans vide</button>
+          {#if inner}
+            <button aria-pressed={edit.cropPreset === "filled"} class:on={edit.cropPreset === "filled"} onclick={() => setPreset("filled")} title="Un cadre plus grand : seuls les trous au milieu de l'image sont remplis">Trous remplis</button>
+          {/if}
+          <button aria-pressed={edit.cropPreset === "bounds"} class:on={edit.cropPreset === "bounds"} onclick={() => setPreset("bounds")} title="Toute l'image, bords et trous remplis">Tout le contenu</button>
+          <button aria-pressed={edit.cropPreset === "custom"} class:on={edit.cropPreset === "custom"} disabled>Libre</button>
         </div>
         {#if hasHoles}
           <div class="group fillbox">
             <label class="switch">
-              <input type="checkbox" bind:checked={fillOn} onchange={refreshFill} />
-              Compléter les bords vides
+              <input type="checkbox" bind:checked={edit.fillOn} onchange={changed} />
+              Remplir les zones vides
             </label>
-            {#if fillOn}
+            {#if edit.fillOn}
               <div class="segmented small">
-                <button aria-pressed={fillMode === "ai"} class:on={fillMode === "ai"} disabled={!status?.ai_runtime} onclick={() => { fillMode = "ai"; refreshFill(); }} title={status?.ai_runtime ? "LaMa : reconstruction réaliste" : "Indisponible sur cette installation"}>IA</button>
-                <button aria-pressed={fillMode === "fast"} class:on={fillMode === "fast"} onclick={() => { fillMode = "fast"; refreshFill(); }} title="Interpolation lisse, instantanée">Rapide</button>
+                <button aria-pressed={edit.fillMode === "ai"} class:on={edit.fillMode === "ai"} disabled={!status?.ai_runtime} onclick={() => { edit.fillMode = "ai"; changed(); }} title={status?.ai_runtime ? "Reconstruction réaliste" : "Indisponible sur cette installation"}>IA</button>
+                <button aria-pressed={edit.fillMode === "fast"} class:on={edit.fillMode === "fast"} onclick={() => { edit.fillMode = "fast"; changed(); }} title="Interpolation lisse, instantanée">Rapide</button>
               </div>
-              {#if fillMode === "ai" && !status?.ai_model}
+              {#if edit.fillMode === "ai" && !status?.ai_model}
                 <span class="muted small">Le modèle IA (200 Mo) sera téléchargé une fois.</span>
-              {:else if fillPreview}
-                <span class="muted small">{Math.round(holeShare * 100)} % du cadre inventé · {fillPreview.device}</span>
+              {:else if doc.fillPreview}
+                <span class="muted small">{percent(holeShare)} % du cadre inventé · {doc.fillPreview.device}</span>
               {/if}
             {:else}
-              <span class="muted small">{Math.round(holeShare * 100)} % du cadre est vide</span>
+              <span class="muted small">{percent(holeShare)} % du cadre est vide</span>
             {/if}
           </div>
+        {:else if inner && edit.cropPreset === "auto"}
+          <span class="muted small">Un trou au milieu de l'image réduit ce cadre : « Trous remplis » le garde entier.</span>
         {/if}
       {:else}
         <div class="segmented">
           {#each [["jpeg", "JPEG"], ["png", "PNG"], ["tiff", "TIFF"]] as [id, label]}
-            <button aria-pressed={format === id} class:on={format === id} onclick={() => (format = id as Format)}>{label}</button>
+            <button aria-pressed={edit.format === id} class:on={edit.format === id} onclick={() => (edit.format = id as Format)}>{label}</button>
           {/each}
         </div>
-        {#if format === "jpeg"}
-          <label class="field slider">Qualité {quality}<input type="range" min="60" max="100" bind:value={quality} /></label>
+        {#if edit.format === "jpeg"}
+          <label class="field slider">Qualité {edit.quality}<input type="range" min="60" max="100" bind:value={edit.quality} /></label>
         {/if}
-        <label class="field slider" title="{mp} mégapixels">Taille {Math.round(scale * 100)} % · {outW} × {outH} px<input type="range" min="0.1" max="1" step="0.05" bind:value={scale} /></label>
+        <label class="field slider" title="{mp} mégapixels">Taille {Math.round(edit.scale * 100)} % · {outW} × {outH} px<input type="range" min="0.1" max="1" step="0.05" bind:value={edit.scale} /></label>
         <div class="group end">
           {#if tooBigJpeg}<span class="chip warn">Trop grand pour JPEG</span>{/if}
           <button class="btn ghost" onclick={saveHugin} title="Pour retoucher dans Hugin">Projet Hugin…</button>
@@ -372,6 +416,8 @@
   }
   .pano.dim {
     filter: saturate(0.6) brightness(0.8);
+    /* most views are ready before that */
+    transition-delay: 600ms;
   }
   .loader {
     position: absolute;
@@ -407,6 +453,7 @@
     animation: fadein var(--motion-slow-effects) both;
   }
   .inline-busy {
+    animation: fadein var(--motion-default-effects) 350ms both;
     position: absolute;
     inset: 0 0 auto 0;
     display: grid;

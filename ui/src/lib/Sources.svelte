@@ -1,7 +1,11 @@
 <script lang="ts">
-  import { fileUrl, type LensType, type SourceSummary, type StitchSettings } from "./api";
+  import { fileUrl, type LensType, type SourceSummary } from "./api";
+  import type { Doc } from "./doc.svelte";
 
-  let { sources, onStitch, onBack }: { sources: SourceSummary; onStitch: (s: StitchSettings) => void; onBack: () => void } = $props();
+  let { doc, visible }: { doc: Doc; visible: boolean } = $props();
+
+  const sources = $derived(doc.sources as SourceSummary);
+  const choices = $derived(doc.choices);
 
   const isVideo = $derived(sources.kind === "video");
   const duration = $derived(sources.video?.duration ?? 0);
@@ -19,18 +23,13 @@
     { id: "action", label: "Caméra d'action", lens: "fisheye", hfov: 120, hint: "GoPro, Insta360… en mode large (fisheye)" },
   ];
   const presets = $derived(isVideo ? videoPresets : photoPresets);
-  let presetId = $state("");
-  const preset = $derived(presets.find((p) => p.id === presetId) ?? presets[0]);
-
-  let start = $state(0);
-  let end = $state(0);
-  let dense = $state(false);
+  const preset = $derived(presets.find((p) => p.id === choices.preset) ?? presets[0]);
   let showOptions = $state(false);
   let videoEl: HTMLVideoElement | undefined = $state();
 
+  // a video in a hidden tab must not go on playing
   $effect(() => {
-    end = duration;
-    start = 0;
+    if (!visible) videoEl?.pause();
   });
 
   const fmt = (t: number) => `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, "0")}`;
@@ -40,7 +39,8 @@
   }
 
   function go() {
-    onStitch({
+    const { start, end, dense } = choices;
+    doc.stitch({
       lens: preset.lens,
       hfov: preset.hfov,
       range: isVideo ? { start: start > 0.05 ? start : null, end: end < duration - 0.05 ? end : null } : { start: null, end: null },
@@ -60,16 +60,16 @@
           {#each sources.thumbs as t}
             <img src={fileUrl(t)} alt="" />
           {/each}
-          <div class="sel" style:left="{(start / duration) * 100}%" style:right="{100 - (end / duration) * 100}%"></div>
+          <div class="sel" style:left="{(choices.start / duration) * 100}%" style:right="{100 - (choices.end / duration) * 100}%"></div>
         </div>
         <div class="range">
           <label class="field">
-            Début · {fmt(start)}
-            <input type="range" min="0" max={duration} step="0.1" bind:value={start} oninput={() => { if (start > end - 0.5) start = Math.max(0, end - 0.5); seek(start); }} />
+            Début · {fmt(choices.start)}
+            <input type="range" min="0" max={duration} step="0.1" bind:value={choices.start} oninput={() => { if (choices.start > choices.end - 0.5) choices.start = Math.max(0, choices.end - 0.5); seek(choices.start); }} />
           </label>
           <label class="field">
-            Fin · {fmt(end)}
-            <input type="range" min="0" max={duration} step="0.1" bind:value={end} oninput={() => { if (end < start + 0.5) end = Math.min(duration, start + 0.5); seek(end); }} />
+            Fin · {fmt(choices.end)}
+            <input type="range" min="0" max={duration} step="0.1" bind:value={choices.end} oninput={() => { if (choices.end < choices.start + 0.5) choices.end = Math.min(duration, choices.start + 0.5); seek(choices.end); }} />
           </label>
         </div>
         <p class="muted meta">
@@ -91,7 +91,16 @@
     <h2>{isVideo ? "Vidéo" : `${sources.files.length} photos`}</h2>
     <p class="muted name" title={sources.files.join("\n")}>{sources.files.map((f) => f.split(/[\\/]/).pop()).slice(0, 3).join(", ")}{sources.files.length > 3 ? "…" : ""}</p>
 
-    <button class="btn primary large go" onclick={go}>Assembler le panorama</button>
+    {#if sources.missing}
+      <p class="lost">
+        La vidéo d'origine est introuvable ({sources.files[0]}).
+        {doc.outcome ? "Le panorama reste modifiable et exportable, mais ne peut pas être assemblé à nouveau." : "Remettez-la à cet endroit, ou à côté du projet, puis ouvrez-le de nouveau."}
+      </p>
+    {/if}
+    <button class="btn primary large go" onclick={go} disabled={sources.missing}>{doc.outcome ? "Assembler à nouveau" : "Assembler le panorama"}</button>
+    {#if doc.outcome}
+      <button class="btn" onclick={() => (doc.screen = "editor")}>Revenir au panorama</button>
+    {/if}
 
     <button class="disclosure" aria-expanded={showOptions} onclick={() => (showOptions = !showOptions)}>
       Options <span class="chev" class:open={showOptions}>›</span>
@@ -101,7 +110,7 @@
         <div class="field">Objectif</div>
         <div class="presets">
           {#each presets as p}
-            <button class="preset" aria-pressed={preset.id === p.id} class:on={preset.id === p.id} onclick={() => (presetId = p.id)}>
+            <button class="preset" aria-pressed={preset.id === p.id} class:on={preset.id === p.id} onclick={() => (choices.preset = p.id)}>
               <strong>{p.label}</strong>
               <span class="muted">{p.hint}</span>
             </button>
@@ -109,14 +118,14 @@
         </div>
         {#if isVideo}
           <label class="switch">
-            <input type="checkbox" bind:checked={dense} />
+            <input type="checkbox" bind:checked={choices.dense} />
             Plus d'images (scènes difficiles, mouvements rapides)
           </label>
         {/if}
       </div>
     {/if}
     <div class="spacer"></div>
-    <button class="btn ghost" onclick={onBack}>Changer de fichiers</button>
+    <button class="btn ghost" onclick={() => (doc.screen = "home")}>Changer de fichiers</button>
   </aside>
 </section>
 
@@ -148,6 +157,15 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .lost {
+    margin: 0;
+    padding: var(--s-3) var(--s-4);
+    border-radius: var(--r-m);
+    background: var(--error-container);
+    color: var(--error);
+    font-size: 13px;
+    overflow-wrap: anywhere;
   }
   .go {
     margin: var(--s-3) 0;

@@ -4,6 +4,7 @@
 
 import { invoke as tauriInvoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import type { Edit, SourceChoices } from "./doc.svelte";
 
 export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -16,7 +17,7 @@ export interface NRect { x: number; y: number; w: number; h: number }
 export interface ToolStatus { name: string; found: boolean }
 export interface AppStatus { version: string; tools: ToolStatus[]; engine_ready: boolean; ai_runtime: boolean; ai_model: boolean }
 export interface VideoInfo { duration: number; width: number; height: number; fps: number; rotation: number; codec: string }
-export interface SourceSummary { kind: "photos" | "video"; files: string[]; thumbs: string[]; video: VideoInfo | null }
+export interface SourceSummary { kind: "photos" | "video"; files: string[]; thumbs: string[]; video: VideoInfo | null; missing: boolean }
 export interface TimeRange { start: number | null; end: number | null }
 export interface StitchSettings { lens: LensType; hfov: number | null; range: TimeRange; video_step: number; max_frames: number }
 export interface PanoInfo {
@@ -25,16 +26,17 @@ export interface PanoInfo {
   used_images: number[]; unconnected_images: number[]; approx_images: number[]; control_points: number;
 }
 export interface Preview {
-  path: string; width: number; height: number; autocrop: NRect; bounds: NRect; coverage: number;
+  path: string; width: number; height: number; autocrop: NRect; autocrop_filled: NRect; bounds: NRect; coverage: number;
   /** base64 bytes, 255 = image, 0 = empty */
   mask: string; mask_width: number; mask_height: number; info: PanoInfo;
 }
-export interface StitchOutcome { info: PanoInfo; preview: Preview; images: number }
+export interface StitchOutcome { info: PanoInfo; preview: Preview; images: number; view: View }
+export interface OpenedProject { summary: SourceSummary; outcome: StitchOutcome | null; ui: { choices?: SourceChoices; edit?: Edit | null } | null }
 export interface View { projection: Projection; yaw: number; pitch: number; roll: number }
 export interface FillPreview { path: string; crop: NRect; device: string }
 export interface ExportOptions { path: string; format: Format; jpeg_quality: number; scale: number; crop: NRect; fill: FillMode }
 export interface ExportResult { path: string; width: number; height: number; filled_pixels: number }
-export interface ProgressEvent { stage: string; label: string; progress: number }
+export interface ProgressEvent { doc: number; stage: string; label: string; detail: string; progress: number; next: number; share: number }
 
 /** URL usable in <img>/<video> for a local file. */
 export const fileUrl = (path: string): string => (inTauri ? convertFileSrc(path) : path);
@@ -54,30 +56,54 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
   return tauriInvoke<T>(cmd, args);
 }
 
+/** Files to open, sent when PanoCraft is started again on a project. */
+export function onOpenFiles(cb: (paths: string[]) => void): Promise<() => void> {
+  return inTauri ? listen<string[]>("open-files", (e) => cb(e.payload)) : Promise.resolve(() => {});
+}
+
+/** Asks where to save a file; null if the user gives up. */
+export async function pickSave(title: string, name: string, kind: string, ext: string): Promise<string | null> {
+  const test = (window as unknown as { __PANOCRAFT_TEST_SAVE__?: Record<string, string> }).__PANOCRAFT_TEST_SAVE__?.[ext];
+  if (test) return test;
+  if (!inTauri) return name;
+  const { save } = await import("@tauri-apps/plugin-dialog");
+  return save({ title, defaultPath: name, filters: [{ name: kind, extensions: [ext] }] });
+}
+
 export const api = {
   status: () => invoke<AppStatus>("app_status"),
-  openSources: (paths: string[]) => invoke<SourceSummary>("open_sources", { paths }),
-  stitch: (settings: StitchSettings) => invoke<StitchOutcome>("stitch", { settings }),
-  setView: (view: View) => invoke<Preview>("set_view", { view }),
-  previewFill: (crop: NRect, mode: FillMode) => invoke<FillPreview>("preview_fill", { crop, mode }),
-  fullSize: () => invoke<[number, number]>("full_size"),
-  export: (options: ExportOptions) => invoke<ExportResult>("export", { options }),
-  downloadModel: () => invoke<void>("download_model"),
-  saveHuginProject: (path: string) => invoke<void>("save_hugin_project", { path }),
-  cancel: () => invoke<void>("cancel"),
+  givenFiles: () => invoke<string[]>("given_files"),
+  openSources: (doc: number, paths: string[]) => invoke<SourceSummary>("open_sources", { doc, paths }),
+  stitch: (doc: number, settings: StitchSettings) => invoke<StitchOutcome>("stitch", { doc, settings }),
+  setView: (doc: number, view: View) => invoke<Preview>("set_view", { doc, view }),
+  previewFill: (doc: number, crop: NRect, mode: FillMode) => invoke<FillPreview>("preview_fill", { doc, crop, mode }),
+  fullSize: (doc: number) => invoke<[number, number]>("full_size", { doc }),
+  export: (doc: number, options: ExportOptions) => invoke<ExportResult>("export", { doc, options }),
+  saveProject: (doc: number, path: string, ui: unknown) => invoke<string>("save_project", { doc, path, ui }),
+  openProject: (doc: number, path: string) => invoke<OpenedProject>("open_project", { doc, path }),
+  closeDoc: (doc: number) => invoke<void>("close_doc", { doc }),
+  saveHuginProject: (doc: number, path: string) => invoke<void>("save_hugin_project", { doc, path }),
+  cancel: (doc: number) => invoke<void>("cancel", { doc }),
 };
 
 // ---------------------------------------------------------------------------
 // Browser mock (development only)
 
 let mockProgress: ((e: ProgressEvent) => void) | null = null;
+const cancelled = new Set<number>();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function fakeJob(label: string, ms: number) {
-  const steps = 12;
-  for (let i = 0; i <= steps; i++) {
-    mockProgress?.({ stage: "mock", label, progress: i / steps });
-    await sleep(ms / steps);
+/** Goes through `stages`: [stage, label, what is counted]. */
+async function fakeJob(doc: number, stages: [string, string, string][], ms: number) {
+  const steps = 14;
+  cancelled.delete(doc);
+  for (const [k, [stage, label, what]] of stages.entries()) {
+    for (let i = 0; i <= steps; i++) {
+      const at = (n: number) => (k + n / steps) / stages.length;
+      mockProgress?.({ doc, stage, label, detail: `${i} / ${steps} ${what}`, progress: at(i), next: at(Math.min(steps, i + 1)), share: i / steps });
+      await sleep(ms / steps / stages.length);
+      if (cancelled.has(doc)) throw "cancelled";
+    }
   }
 }
 
@@ -86,39 +112,52 @@ const mockInfo: PanoInfo = {
   image_count: 15, used_images: [...Array(15).keys()], unconnected_images: [], approx_images: [], control_points: 578,
 };
 
+let shots = 0;
 const mockPreview = (): Preview => ({
-  path: "/demo/preview.png", width: 2000, height: 345,
+  path: `/demo/preview.png?${++shots}`, width: 2000, height: 345,
   mask: btoa(String.fromCharCode(...Array.from({ length: 40 * 7 }, (_, i) => (Math.floor(i / 40) % 6 === 0 ? 0 : 255)))), mask_width: 40, mask_height: 7,
-  autocrop: { x: 0, y: 0.255, w: 1, h: 0.5 }, bounds: { x: 0, y: 0.02, w: 1, h: 0.96 }, coverage: 0.76, info: mockInfo,
+  autocrop: { x: 0, y: 0.255, w: 1, h: 0.5 }, autocrop_filled: { x: 0, y: 0.2, w: 1, h: 0.6 }, bounds: { x: 0, y: 0.02, w: 1, h: 0.96 }, coverage: 0.76, info: mockInfo,
 });
+const mockSources = (missing = false): SourceSummary => ({
+  kind: "video", files: ["C:/Users/moi/Vidéos/plage.mp4"],
+  thumbs: [...Array(8).keys()].map((i) => `/demo/v${i}.jpg`),
+  video: { duration: 10, width: 1280, height: 720, fps: 30, rotation: 0, codec: "h264" }, missing,
+});
+const mockOutcome = (): StitchOutcome => ({ info: mockInfo, preview: mockPreview(), images: 15, view: { projection: "auto", yaw: 0, pitch: 0, roll: 0 } });
 
 async function mock(cmd: string, args?: Record<string, unknown>): Promise<unknown> {
+  const doc = (args?.doc as number) ?? 0;
+  const slow = Number(new URLSearchParams(location.search).get("slow") ?? 1);
   switch (cmd) {
     case "app_status":
       return { version: "dev", tools: [], engine_ready: true, ai_runtime: true, ai_model: false } satisfies AppStatus;
+    case "given_files":
+      return [];
     case "open_sources":
-      await fakeJob("Lecture de la vidéo…", 600);
-      return {
-        kind: "video", files: ["C:/Users/moi/Vidéos/plage.mp4"],
-        thumbs: [...Array(8).keys()].map((i) => `/demo/v${i}.jpg`),
-        video: { duration: 10, width: 1280, height: 720, fps: 30, rotation: 0, codec: "h264" },
-      } satisfies SourceSummary;
+      await fakeJob(doc, [["open", "Lecture de la vidéo…", "vignettes"]], 600);
+      return mockSources();
+    case "open_project":
+      await fakeJob(doc, [["open", "Ouverture du projet…", "Mo"]], 600);
+      return { summary: mockSources(true), outcome: mockOutcome(), ui: null } satisfies OpenedProject;
+    case "save_project":
+      await fakeJob(doc, [["save", "Enregistrement du projet…", "Mo"]], 600);
+      return args!.path;
     case "stitch":
-      await fakeJob("Recherche des points communs…", 2500);
-      return { info: mockInfo, preview: mockPreview(), images: 15 } satisfies StitchOutcome;
+      await fakeJob(doc, [["read", "Lecture de la vidéo…", "images"], ["track", "Suivi du mouvement de la caméra…", "images"], ["extract", "Extraction des images…", "images"], ["match", "Recherche des repères…", "images"], ["align", "Alignement des images…", "passes"], ["preview", "Fusion des images…", "images"]], 3000 * slow);
+      return mockOutcome();
     case "set_view":
-      await fakeJob("Projection des images…", 700);
+      await fakeJob(doc, [["preview", "Calcul de l'aperçu…", "images"]], 350 * slow);
       return mockPreview();
     case "preview_fill":
-      await fakeJob("Complétion des bords…", 900);
-      return { path: "/demo/fill.png", crop: args!.crop as NRect, device: "mock" } satisfies FillPreview;
+      await fakeJob(doc, [["fill", "Remplissage des trous (IA)…", "trous"]], 900);
+      return { path: "/demo/fill.png", crop: args!.crop as NRect, device: "carte graphique" } satisfies FillPreview;
     case "full_size":
       return [5749, 993];
     case "export":
-      await fakeJob("Fusion des images…", 1500);
+      await fakeJob(doc, [["project", "Projection des images…", "images"], ["blend", "Fusion des images…", "images"], ["save", "Enregistrement du fichier…", "Mo"]], 2000 * slow);
       return { path: (args!.options as ExportOptions).path, width: 5749, height: 981, filled_pixels: 1000 } satisfies ExportResult;
-    case "download_model":
-      await fakeJob("Téléchargement du modèle IA…", 1500);
+    case "cancel":
+      cancelled.add(doc);
       return;
     default:
       return;

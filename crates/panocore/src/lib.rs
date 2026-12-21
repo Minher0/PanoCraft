@@ -21,5 +21,6 @@ pub mod fill;
 #[cfg(feature = "ai")]
 pub mod lama;
 pub mod export;
+pub mod file;
 pub mod project;
 pub mod sphere;
