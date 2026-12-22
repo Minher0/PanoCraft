@@ -90,7 +90,7 @@ cd ui; npm ci; cd ..
 ./ui/node_modules/.bin/tauri build     # installateur → target/release/bundle/nsis/
 ```
 
-La CI (`.github/workflows/build.yml`) exécute les tests et assemble des panoramas de test sous Linux et sous Windows. Elle produit aussi l'installateur à chaque push.
+La CI (`.github/workflows/build.yml`) exécute les tests et assemble des panoramas de test sous Linux et sous Windows. Elle produit aussi l'installateur à chaque push. Une étape ne tourne que si un fichier dont elle dépend a changé depuis sa dernière réussite (`scripts/ci_plan.py`) : pousser sur `main` une version déjà testée sur une branche la publie aussitôt. Avec `[essai]` dans le message d'un commit sur une branche `claude/…`, seul l'APK est construit.
 
 En ligne de commande (Linux avec `hugin-tools enblend ffmpeg`, ou Windows avec `PANOCRAFT_ENGINE=engine`) :
 

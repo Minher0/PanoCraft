@@ -3,6 +3,8 @@
 the panorama covers what the camera saw, with no frame left out.
 
     python3 scripts/check_video_coverage.py testdata out [path/to/panocraft-cli]
+
+ONLY="rows jerky": those videos only.
 """
 import json
 import os
@@ -14,6 +16,8 @@ data, out = sys.argv[1], sys.argv[2]
 cli = sys.argv[3] if len(sys.argv) > 3 else os.path.join("target", "release", "panocraft-cli")
 expected = json.load(open(os.path.join(data, "video", "hard.json")))
 os.makedirs(out, exist_ok=True)
+if os.environ.get("ONLY"):
+    expected = {name: expected[name] for name in os.environ["ONLY"].split()}
 failures = []
 
 

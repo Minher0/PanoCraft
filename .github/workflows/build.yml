@@ -1,9 +1,15 @@
 name: build
 
+# Every push is checked; one on main whose version has no release publishes it,
+# for Windows and Android together.
+#
+# `plan` (scripts/ci_plan.py) first looks at what has changed since each job last
+# succeeded: the others are not run again. All of them must have succeeded, now
+# or before, on what is published.
+
 on:
   push:
-    branches: [main, "claude/**", "!claude/android-**"]
-    tags: ["v*"]
+    branches: [main, "claude/**"]
   pull_request:
   workflow_dispatch:
 
@@ -11,47 +17,56 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+  actions: read
+
 jobs:
-  # Core logic + end-to-end stitching with the real Hugin tools (Linux packages).
-  test:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+      from: ${{ steps.plan.outputs.from }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: python3 scripts/ci_plan.py --test
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_plan.py
+
+  # Synthetic photos and videos, drawn once for all the jobs.
+  data:
+    needs: plan
+    if: fromJSON(needs.plan.outputs.run).data
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install Hugin, enblend, ffmpeg
+      - uses: actions/cache@v4
+        id: data
+        with:
+          path: testdata
+          key: testdata-${{ hashFiles('scripts/make_test_data.py', 'scripts/heic_test.py') }}
+      - if: steps.data.outputs.cache-hit != 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends hugin-tools enblend ffmpeg
-          # (the Pillow of Ubuntu leaves the lens out of the test photos)
-          python3 -m venv py && py/bin/pip -q install numpy pillow
-          echo "$PWD/py/bin" >> "$GITHUB_PATH"
-      - name: Unit tests
-        run: cargo test -p panocore --no-default-features
-      - name: Generate synthetic test data
-        run: python3 scripts/make_test_data.py testdata
-      - name: Build CLI
-        run: cargo build --release -p panocraft-cli --no-default-features
-      - name: Stitch photos
-        run: target/release/panocraft-cli stitch testdata/photos/*.jpg -o out/photos.jpg --fill fast
-      - name: Stitch 360° sphere
-        run: target/release/panocraft-cli stitch testdata/sphere/*.jpg -o out/sphere.jpg --crop all --scale 0.5
-      - name: The sphere is whole
-        run: python3 scripts/check_sphere.py out/sphere.jpg
-      - name: Stitch video pan
-        run: target/release/panocraft-cli stitch testdata/video/pan.mp4 -o out/pan.jpg
-      - name: Stitch 360° video loop
-        run: target/release/panocraft-cli stitch testdata/video/loop360.mp4 -o out/loop360.jpg --fill fast --scale 0.5
-      - name: Irregular videos (back and forth, rows, quick swing) cover everything seen
-        run: |
-          python3 scripts/make_test_data.py testdata --hard
-          python3 scripts/check_video_coverage.py testdata out/hard
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          # (the Pillow of Ubuntu leaves the lens out of the photos)
+          python3 -m venv py && py/bin/pip -q install numpy pillow pillow-heif
+          py/bin/python scripts/make_test_data.py testdata & usual=$!
+          py/bin/python scripts/make_test_data.py hard --hard
+          wait $usual
+          mv hard/video/* testdata/video/
+          py/bin/python scripts/heic_test.py make testdata/photos testdata/heic
       - uses: actions/upload-artifact@v4
         with:
-          name: test-panoramas
-          path: out/
+          name: testdata
+          path: testdata
 
   ui:
+    needs: plan
+    if: fromJSON(needs.plan.outputs.run).ui
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -67,10 +82,87 @@ jobs:
       - name: The version has its changelog
         run: python3 scripts/release_notes.py "$(jq -r .version src-tauri/tauri.conf.json)"
 
+  # Core logic + end-to-end stitching with the real Hugin tools (Linux packages).
+  core:
+    needs: [plan, data]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && fromJSON(needs.plan.outputs.run).core }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Hugin, enblend, ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends hugin-tools enblend ffmpeg
+          # (the Pillow of Ubuntu leaves the lens out of the test photos)
+          python3 -m venv py && py/bin/pip -q install numpy pillow
+          echo "$PWD/py/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@v4
+        with:
+          name: testdata
+          path: testdata
+      - name: Unit tests
+        run: cargo test -p panocore --no-default-features
+      - name: Build CLI
+        run: cargo build --release -p panocraft-cli --no-default-features
+      - name: Stitch photos
+        run: target/release/panocraft-cli stitch testdata/photos/*.jpg -o out/photos.jpg --fill fast
+      - name: Stitch 360° sphere
+        run: target/release/panocraft-cli stitch testdata/sphere/*.jpg -o out/sphere.jpg --crop all --scale 0.5
+      - name: The sphere is whole
+        run: python3 scripts/check_sphere.py out/sphere.jpg
+      - name: Stitch video pan
+        run: target/release/panocraft-cli stitch testdata/video/pan.mp4 -o out/pan.jpg
+      - name: Stitch 360° video loop
+        run: target/release/panocraft-cli stitch testdata/video/loop360.mp4 -o out/loop360.jpg --fill fast --scale 0.5
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-panoramas
+          path: out/
+
+  # Back and forth, rows, quick swing, whole sphere: everything seen is there.
+  irregular:
+    needs: [plan, data]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && fromJSON(needs.plan.outputs.run).irregular }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        videos: [zigzag reverse jerky, rows, drone]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: irregular
+          save-if: ${{ matrix.videos == 'rows' }}
+      - name: Install Hugin, enblend, ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends hugin-tools enblend ffmpeg
+          # (the Pillow of Ubuntu leaves the lens out of the test photos)
+          python3 -m venv py && py/bin/pip -q install numpy pillow
+          echo "$PWD/py/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@v4
+        with:
+          name: testdata
+          path: testdata
+      - run: cargo build --release -p panocraft-cli --no-default-features
+      - run: python3 scripts/check_video_coverage.py testdata out
+        env:
+          ONLY: ${{ matrix.videos }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: irregular ${{ matrix.videos }}
+          path: out/
+
   # The real desktop app driven through WebDriver (tauri-driver) under Xvfb.
   app-e2e:
+    needs: [plan, data]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && fromJSON(needs.plan.outputs.run)['app-e2e'] }}
     runs-on: ubuntu-24.04
-    needs: [ui]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -90,7 +182,10 @@ jobs:
         working-directory: ui
       - name: Build app (debug)
         run: ./ui/node_modules/.bin/tauri build --debug --no-bundle
-      - run: python3 scripts/make_test_data.py testdata
+      - uses: actions/download-artifact@v4
+        with:
+          name: testdata
+          path: testdata
       - name: Drive the app
         run: xvfb-run -a -s "-screen 0 1280x860x24" python3 scripts/e2e_app.py testdata/photos out
       - uses: actions/upload-artifact@v4
@@ -101,8 +196,9 @@ jobs:
 
   # Windows installer (NSIS) with the bundled engine.
   windows:
+    needs: plan
+    if: fromJSON(needs.plan.outputs.run).windows
     runs-on: windows-latest
-    needs: [test, ui]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -131,9 +227,29 @@ jobs:
         with:
           name: PanoCraft-windows-installer
           path: target/release/bundle/nsis/*.exe
-      - uses: actions/setup-python@v5
+
+  windows-engine:
+    needs: [plan, data]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && fromJSON(needs.plan.outputs.run)['windows-engine'] }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Cache engine downloads
+        uses: actions/cache@v4
         with:
-          python-version: "3.12"
+          path: target/engine-cache
+          key: engine-${{ hashFiles('scripts/fetch-engine.ps1') }}
+      - name: Assemble engine (Hugin, ffmpeg)
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./scripts/fetch-engine.ps1
+      - uses: actions/download-artifact@v4
+        with:
+          name: testdata
+          path: testdata
       - name: End-to-end test with the Windows engine (accented paths)
         shell: pwsh
         run: |
@@ -141,9 +257,8 @@ jobs:
           $env:PANOCRAFT_ENGINE = "$PWD\engine"
           $env:PATH = "$PWD\engine\ffmpeg\bin;$env:PATH"
           ./target/release/panocraft-cli.exe check
-          pip install numpy pillow
-          python scripts/make_test_data.py "testdata\Été à la plage"
-          $d = "testdata\Été à la plage"
+          $d = "Été à la plage"
+          Rename-Item testdata $d
           ./target/release/panocraft-cli.exe stitch (Get-ChildItem "$d\photos\*.jpg").FullName -o "out\Panorama été.jpg" --fill fast
           if ($LASTEXITCODE -ne 0) { exit 1 }
           ./target/release/panocraft-cli.exe stitch "$d\video\loop360.mp4" -o "out\boucle 360.jpg" --scale 0.5 --project "out\boucle été.panocraft"
@@ -151,10 +266,35 @@ jobs:
           Remove-Item -Recurse "$d\video"
           ./target/release/panocraft-cli.exe stitch "out\boucle été.panocraft" -o "out\boucle rouverte.jpg" --scale 0.5 --projection panini
           if ($LASTEXITCODE -ne 0) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-test-panoramas
+          path: out/
+
+  # The installer, as people use it.
+  windows-app:
+    needs: [plan, windows, windows-engine]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && fromJSON(needs.plan.outputs.run)['windows-app'] }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: PanoCraft-windows-installer
+          run-id: ${{ fromJSON(needs.plan.outputs.from).windows }}
+          github-token: ${{ github.token }}
+          path: setup
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-test-panoramas
+          run-id: ${{ fromJSON(needs.plan.outputs.from)['windows-engine'] }}
+          github-token: ${{ github.token }}
+          path: out
       - name: Installed app opens projects by double-click
         shell: pwsh
         run: |
-          $setup = (Get-ChildItem target/release/bundle/nsis/*.exe | Select-Object -First 1).FullName
+          $setup = (Get-ChildItem setup/*.exe | Select-Object -First 1).FullName
           Start-Process $setup -ArgumentList "/S" -Wait
           $class = (Get-ItemProperty "HKCU:\Software\Classes\.panocraft").'(default)'
           $command = (Get-ItemProperty "HKCU:\Software\Classes\$class\shell\open\command").'(default)'
@@ -182,50 +322,269 @@ jobs:
       - name: Installed app updates itself
         shell: pwsh
         run: |
-          node scripts/e2e_update_windows.mjs (Get-ChildItem target/release/bundle/nsis/*.exe | Select-Object -First 1).FullName out
+          node scripts/e2e_update_windows.mjs (Get-ChildItem setup/*.exe | Select-Object -First 1).FullName out
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: windows-test-panoramas
+          name: windows-screens
+          path: out/*.png
+
+  # The programs of the engine for Android, built once with the NDK: for phones
+  # (arm64) and for the emulator (x86_64).
+  engine:
+    needs: plan
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && fromJSON(needs.plan.outputs.run).engine }}
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        abi: [arm64-v8a, x86_64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: engine
+        with:
+          path: engine.tar
+          key: android-engine-${{ matrix.abi }}-${{ hashFiles('android/build*.sh', 'android/fetch-sources.sh', 'android/engine/**') }}
+      - if: steps.engine.outputs.cache-hit != 'true'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build perl nasm
+      - if: steps.engine.outputs.cache-hit != 'true'
+        run: |
+          WORK=$PWD/android-work ABI=${{ matrix.abi }} android/build.sh
+          tar cf engine.tar -C android-work/${{ matrix.abi }} engine
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: android-build-logs-${{ matrix.abi }}
+          path: android-work/${{ matrix.abi }}/log/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-engine-${{ matrix.abi }}
+          path: engine.tar
+
+  # The phone's programs on a real 64-bit ARM machine (they are static: they
+  # need no Android around them), on the same files as the Windows tests.
+  arm:
+    needs: [plan, data, engine]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && fromJSON(needs.plan.outputs.run).arm }}
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-engine-arm64-v8a
+      - uses: actions/download-artifact@v4
+        with:
+          name: testdata
+          path: testdata
+      - run: |
+          tar xf engine.tar
+          nproc; free -h; lscpu | head -20
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg time
+          cargo build --release -p panocraft-cli --no-default-features
+      - name: Same tests as on Windows, with the Android engine
+        run: |
+          export PANOCRAFT_ENGINE=$PWD/engine HUGIN_DATA=$PWD/engine/hugin/data
+          cli=target/release/panocraft-cli
+          $cli check
+          mkdir -p out
+          run() { /usr/bin/time -f "%e s, %M Ko au plus par outil" "$@"; }
+          run $cli stitch testdata/photos/*.jpg -o out/photos.jpg --fill fast
+          run $cli stitch testdata/video/loop360.mp4 -o out/loop360.jpg --scale 0.5
+          run $cli stitch testdata/sphere/*.jpg -o out/sphere.jpg --crop all --scale 0.5
+          run $cli stitch testdata/video/pan.mp4 -o out/pan.jpg
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-panoramas
           path: out/
 
-  android:
-    uses: ./.github/workflows/android.yml
-    secrets: inherit
+  emulated:
+    needs: [plan, data, engine]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && fromJSON(needs.plan.outputs.run).emulated }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: actions/cache/restore@v4
+        id: gradle
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('src-tauri/gen/android/**/*.kts', 'src-tauri/gen/android/**/gradle-wrapper.properties') }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-engine-x86_64
+      - run: npm ci
+        working-directory: ui
+      - uses: actions/download-artifact@v4
+        with:
+          name: testdata
+          path: testdata
+      - name: Build, for the emulator
+        run: |
+          export WORK=$PWD/android-work NDK_HOME=$ANDROID_NDK_LATEST_HOME
+          O=src-tauri/gen/android/app/build/outputs/apk/universal
+          mkdir -p "$WORK/x86_64"; tar xf engine.tar -C "$WORK/x86_64"
+          ABI=x86_64 android/jni.sh
+          # Gradle's libraries come from Maven, which now and then answers
+          # "too many requests": later is fine
+          build() { for wait in 60 180 300 0; do ui/node_modules/.bin/tauri android build --ci --debug --apk --target x86_64 "$@" && return; [ $wait = 0 ] || { echo "nouvel essai dans $wait s"; sleep $wait; }; done; return 1; }
+          build
+          cp $O/debug/*.apk panocraft-emulator.apk
+          # the same, said to be newer: what the first one updates to
+          build --config '{"version":"9.0.0"}'
+          cp $O/debug/*.apk panocraft-newer.apk
+      - uses: actions/cache/save@v4
+        if: steps.gradle.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ steps.gradle.outputs.cache-primary-key }}
+      - name: In an emulated Android
+        timeout-minutes: 50
+        env:
+          HEIC: testdata/heic
+          NEWER: panocraft-newer.apk
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          python3 -m venv py && py/bin/pip -q install numpy pillow
+          npm install --no-save --no-audio --no-fund playwright-core
+          scripts/emulated.sh panocraft-emulator.apk testdata/photos out
+          py/bin/python scripts/heic_test.py check testdata/photos out/heic
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-app-test
+          path: out/
 
-  # A push on main whose version has no release yet publishes it, for Windows
-  # and Android together: bump the version (scripts/bump-version.py) and push.
+  # The application for phones, signed with the key of PanoCraft.
+  apk:
+    needs: [plan, engine]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && fromJSON(needs.plan.outputs.run).apk }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: actions/cache/restore@v4
+        id: gradle
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('src-tauri/gen/android/**/*.kts', 'src-tauri/gen/android/**/gradle-wrapper.properties') }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-engine-arm64-v8a
+      - run: npm ci
+        working-directory: ui
+      - name: Build, for phones
+        env:
+          ANDROID_KEY: ${{ secrets.ANDROID_KEY }}
+        run: |
+          export WORK=$PWD/android-work NDK_HOME=$ANDROID_NDK_LATEST_HOME
+          O=src-tauri/gen/android/app/build/outputs/apk/universal
+          mkdir -p "$WORK/arm64-v8a"; tar xf engine.tar -C "$WORK/arm64-v8a"
+          ABI=arm64-v8a android/jni.sh
+          for wait in 60 180 300 0; do ui/node_modules/.bin/tauri android build --ci --apk --target aarch64 && break; [ $wait = 0 ] && exit 1; sleep $wait; done
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/zipalign" -f -p 4 $O/release/*.apk aligned.apk
+          apk=PanoCraft_$(jq -r .version src-tauri/tauri.conf.json)_android.apk
+          if [ -n "$ANDROID_KEY" ]; then
+            # one line: password, colon, key store in base 64
+            ks=$RUNNER_TEMP/key.p12; trap 'rm -f "$ks"' EXIT
+            printf %s "${ANDROID_KEY#*:}" | tr -d ' \r\n' | base64 -d > "$ks"
+            export PASSWORD=$(printf %s "${ANDROID_KEY%%:*}" | tr -d ' \r\n'); echo "::add-mask::$PASSWORD"
+            "$BT/apksigner" sign --ks "$ks" --ks-key-alias panocraft --ks-pass env:PASSWORD --out "$apk" aligned.apk
+            # phones refuse an update signed with another key
+            "$BT/apksigner" verify --print-certs "$apk" | grep -q "SHA-256 digest: $(cat android/signature.sha256)" || { echo "::error::ANDROID_KEY n'est pas la clé de PanoCraft"; exit 1; }
+          else
+            echo "::warning::pas de secret ANDROID_KEY : APK signé avec une clé jetable"
+            keytool -genkeypair -keystore essai.keystore -storepass panocraft -alias essai -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=PanoCraft essai"
+            "$BT/apksigner" sign --ks essai.keystore --ks-pass pass:panocraft --out "$apk" aligned.apk
+          fi
+          ls -la ./*.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: panocraft-android-apk
+          path: PanoCraft_*_android.apk
+
   release:
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [test, ui, app-e2e, windows, android]
+    needs: [plan, data, engine, ui, core, irregular, app-e2e, windows, windows-engine, windows-app, arm, emulated, apk]
+    if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !cancelled() && !contains(needs.*.result, 'failure') && needs.plan.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write  # create the tag and the release
+      actions: read
     steps:
       - uses: actions/checkout@v4
+      - name: Everything has succeeded, now or before
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          RUN: ${{ needs.plan.outputs.run }}
+        run: |
+          jq -rn 'env.NEEDS|fromjson as $n | env.RUN|fromjson|to_entries[] | select(.value and $n[.key].result != "success") | .key' > missing
+          [ ! -s missing ] || { echo "::error::pas encore réussi : $(tr '\n' ' ' < missing)"; exit 1; }
       - name: Release needed?
         id: rel
         run: |
           tag=v$(jq -r .version src-tauri/tauri.conf.json); create=true
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tag=$GITHUB_REF_NAME
-          elif [ -n "$(git ls-remote --tags origin "refs/tags/$tag")" ]; then create=false; fi
+          [ -z "$(git ls-remote --tags origin "refs/tags/$tag")" ] || create=false
           echo "$tag, release : $create"
           printf 'tag=%s\ncreate=%s\n' "$tag" "$create" >> "$GITHUB_OUTPUT"
-          if [ $create = true ] && [ "${{ needs.android.outputs.signed }}" != true ]; then
-            echo "::error::le secret ANDROID_KEY manque : l'application Android ne serait pas signée"; exit 1
-          fi
       - name: Release notes, from CHANGELOG.md
         run: python3 scripts/release_notes.py "$(jq -r .version src-tauri/tauri.conf.json)" > notes.md
       - uses: actions/download-artifact@v4
         with:
           name: PanoCraft-windows-installer
+          run-id: ${{ fromJSON(needs.plan.outputs.from).windows }}
+          github-token: ${{ github.token }}
           path: files
       - uses: actions/download-artifact@v4
         with:
           name: panocraft-android-apk
+          run-id: ${{ fromJSON(needs.plan.outputs.from).apk }}
+          github-token: ${{ github.token }}
           path: files
-      - run: ls -la files; test "$(ls files | wc -l)" = 2
+      - name: Both files, of this version, and signed
+        run: |
+          v=$(jq -r .version src-tauri/tauri.conf.json); ls -la files
+          test -s "files/PanoCraft_${v}_x64-setup.exe"; test -s "files/PanoCraft_${v}_android.apk"; test "$(ls files | wc -l)" = 2
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" verify --print-certs "files/PanoCraft_${v}_android.apk" | grep -q "SHA-256 digest: $(cat android/signature.sha256)" || { echo "::error::l'application Android n'est pas signée avec la clé de PanoCraft (secret ANDROID_KEY)"; exit 1; }
       - name: Release
         if: steps.rel.outputs.create == 'true'
         uses: softprops/action-gh-release@v2
