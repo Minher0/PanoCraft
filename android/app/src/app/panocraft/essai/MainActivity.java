@@ -121,7 +121,7 @@ public class MainActivity extends Activity {
         // automatic test (adb shell am start … --es essai <folder> --ei taille 0 --ei vide 1):
         // files put by adb in the application's own folder
         String test = getIntent().getStringExtra("essai");
-        File[] in = test == null ? null : new File(getExternalFilesDir(null), test).listFiles();
+        File[] in = test == null ? null : new File(getFilesDir(), test).listFiles();
         if (in != null) {
             Arrays.sort(in);
             inputs.addAll(Arrays.asList(in));
@@ -318,7 +318,7 @@ public class MainActivity extends Activity {
     }
 
     private void keepForTest(String told, boolean good) {
-        File dir = getExternalFilesDir(null);
+        File dir = getFilesDir();
         try {
             if (good) try (InputStream in = new FileInputStream(output); OutputStream out = new FileOutputStream(new File(dir, "panorama.jpg"))) {
                 copy(in, out);
