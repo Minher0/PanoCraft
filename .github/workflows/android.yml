@@ -1,0 +1,72 @@
+name: android
+
+# Trial: the engine on Android. Built once with the NDK, then run on a real
+# 64-bit ARM machine (its files are static: they need no Android around them).
+on:
+  push:
+    branches: ["claude/android-**"]
+  workflow_dispatch:
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: engine
+        with:
+          path: engine
+          key: android-engine-${{ hashFiles('android/**') }}
+      - if: steps.engine.outputs.cache-hit != 'true'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build perl
+      - if: steps.engine.outputs.cache-hit != 'true'
+        run: |
+          WORK=$PWD/android-work android/build.sh
+          mv android-work/arm64-v8a/engine engine
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: android-build-logs
+          path: android-work/arm64-v8a/log/
+      - run: tar cf engine.tar engine
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-engine
+          path: engine.tar
+
+  arm:
+    needs: engine
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-engine
+      - run: |
+          tar xf engine.tar
+          nproc; free -h; lscpu | head -20
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg python3-numpy python3-pil
+          cargo build --release -p panocraft-cli --no-default-features
+          python3 scripts/make_test_data.py testdata
+      - name: Same tests as on Windows, with the Android engine
+        run: |
+          export PANOCRAFT_ENGINE=$PWD/engine HUGIN_DATA=$PWD/engine/hugin/data
+          cli=target/release/panocraft-cli
+          $cli check
+          mkdir -p out
+          run() { /usr/bin/time -f "%e s, %M Ko au plus par outil" "$@"; }
+          run $cli stitch testdata/photos/*.jpg -o out/photos.jpg --fill fast
+          run $cli stitch testdata/video/loop360.mp4 -o out/loop360.jpg --scale 0.5
+          run $cli stitch testdata/sphere/*.jpg -o out/sphere.jpg --crop all --scale 0.5
+          run $cli stitch testdata/video/pan.mp4 -o out/pan.jpg
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-panoramas
+          path: out/
