@@ -104,12 +104,14 @@ Pour la complétion IA hors installateur, définissez `ORT_DYLIB_PATH` vers `onn
 
 ## Publier une version
 
+Écrivez d'abord ce qui change dans [`CHANGELOG.md`](CHANGELOG.md), sous « Non publié », puis :
+
 ```sh
 python3 scripts/bump-version.py patch   # ou minor, major, ou un numéro : 0.2.0
 git commit -am "Version 0.1.2" && git push origin main
 ```
 
-La CI fait le reste. Elle teste, construit l'installateur, puis crée le tag `v<version>` et la release GitHub avec l'installateur. Un push sur `main` sans changement de version ne publie rien.
+La CI fait le reste. Elle teste, construit l'installateur, puis crée le tag `v<version>` et la release GitHub, avec l'installateur et la section du changelog. Sans changelog pour cette version, elle échoue et ne publie rien. Un push sur `main` sans changement de version ne publie rien.
 
 ## Limites connues
 

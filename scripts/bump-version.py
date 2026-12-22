@@ -4,9 +4,13 @@
     python3 scripts/bump-version.py 0.1.2      # explicit version
     python3 scripts/bump-version.py patch      # 0.1.1 -> 0.1.2 (also: minor, major)
 
+What changes must already be written in CHANGELOG.md, under « Non publié »: it
+gets the version's number and date here, and becomes the notes of the release.
+
 Then commit and push to main: the CI builds the installer and publishes the
 release v<version> by itself.
 """
+import datetime
 import json
 import re
 import sys
@@ -25,6 +29,15 @@ def main(arg):
         new = arg
     else:
         sys.exit("version attendue : X.Y.Z, patch, minor ou major")
+    log = ROOT / "CHANGELOG.md"
+    changes = log.read_text(encoding="utf-8")
+    if f"## [{new}]" not in changes:
+        pending = re.search(r"^## \[Non publié\]\n(.*?)(?=^## \[|\Z)", changes, flags=re.M | re.S)
+        if not pending or not pending.group(1).strip():
+            sys.exit("CHANGELOG.md : écrivez d'abord les changements sous « Non publié »")
+        heading = f"## [Non publié]\n\n## [{new}] - {datetime.date.today():%Y-%m-%d}\n"
+        changes = changes[: pending.start()] + heading + changes[pending.start(1) :]
+        log.write_text(changes, encoding="utf-8")
     edits = [
         (CONF, r'("version":\s*")[^"]+(")'),
         (ROOT / "ui" / "package.json", r'("version":\s*")[^"]+(")'),

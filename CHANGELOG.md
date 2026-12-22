@@ -1,0 +1,108 @@
+# Changelog
+
+Ce qui change dans PanoCraft, version par version. Chaque release GitHub reprend la section de sa version.
+
+Les changements à venir s'écrivent sous « Non publié » ; `scripts/bump-version.py` leur donne leur numéro et leur date.
+
+## [Non publié]
+
+## [0.4.0] - 2026-12-22
+
+Toute l'interface est refaite : le panorama occupe la fenêtre, les réglages flottent autour.
+
+### Nouveautés
+
+- **Thème clair ou sombre**, selon le réglage de Windows.
+- **Début et fin d'une vidéo réglés sur la bande d'images**, avec lecture de la partie choisie.
+- **Panneau d'export** (Ctrl+E) : format, qualité et taille, pendant que l'image montre le cadre exact qui sera enregistré.
+
+### Améliorations
+
+- Une seule barre en haut au lieu de deux. L'étape suivante (Assembler, puis Exporter) est toujours en haut à droite ; deux flèches mènent d'un écran à l'autre.
+- Un panorama à 360° va d'un bord à l'autre de la fenêtre.
+- La taille du cadre en pixels s'affiche pendant le recadrage.
+- Les photos à assembler s'affichent plus grandes.
+- Tous les choix se font aussi au clavier, avec les flèches.
+- Les réglages de Windows sur le contraste élevé, la transparence et les animations sont respectés.
+
+## [0.3.0] - 2026-12-22
+
+Onglets, projets à enregistrer, et une progression qui dit vraiment où elle en est.
+
+### Nouveautés
+
+- **Onglets** : chaque panorama a le sien. On peut en régler un pendant qu'un autre s'assemble.
+- **Projets `.panocraft`** : images, assemblage et réglages dans un seul fichier. Il s'ouvre depuis l'application, par glisser-déposer ou d'un double-clic, sans rien recalculer.
+- **Question à la fermeture** d'un onglet ou de l'application s'il reste du travail non enregistré.
+- **Trous au milieu de l'image** : ils se remplissent à part, sans toucher aux bords (« Trous remplis »).
+
+### Améliorations
+
+- **Progression détaillée** : étapes, nombre d'images traitées, temps écoulé et restant. L'export ne reste plus bloqué à 0 %.
+- **Réorienter le panorama ou changer de projection est bien plus rapide** : l'aperçu est recalculé sans tout réassembler.
+- Les trous remplis par IA le sont presque à la pleine résolution de l'image.
+- Projections « Petite planète » et « Panini » plus propres sur les panoramas complets.
+- Écran d'accueil allégé.
+
+### Corrections
+
+- **Le remplissage par IA n'échoue plus avec DirectML** (carte graphique). Si la carte ne convient pas, il continue sur le processeur.
+- L'export n'échoue plus quand une image se trouve hors du cadre.
+- Les plus petits trous noirs laissés par la fusion sont réparés aussi.
+
+## [0.2.1] - 2026-12-21
+
+Plus de morceaux de ciel mal placés dans les vidéos.
+
+### Améliorations
+
+- **Vidéos de drones DJI** : l'orientation de la nacelle enregistrée dans la vidéo sert à placer le ciel et la mer, là où l'image n'offre aucun repère.
+- L'export n'est plus ralenti quand l'ordinateur est occupé.
+
+### Corrections
+
+- Les images de ciel uni ne sont plus placées au hasard (second soleil, carrés de ciel aux bords nets). Celles dont la position reste inconnue sont laissées de côté.
+- Plus de bandes de couleur dans le ciel : les écarts d'exposition entre les images d'une vidéo sont mieux corrigés.
+- Les trous noirs que la fusion laissait parfois à la rencontre des raccords sont réparés.
+
+## [0.2.0] - 2026-12-21
+
+Les vidéos de drone, du sol au ciel, et un logo.
+
+### Nouveautés
+
+- **Suivi de la caméra en trois dimensions** : une vidéo peut regarder droit vers le sol ou vers le ciel. Avant, une grande partie du ciel était perdue.
+- **Champ de vision mesuré dans la vidéo**, sans avoir à connaître l'objectif.
+- Nouveau logo et nouvelles icônes.
+
+### Améliorations
+
+- Les images sont choisies pour couvrir tout ce que la vidéo a montré, sans laisser de trou.
+- L'horizon est redressé et le ciel reste en haut.
+- La carte graphique décode la vidéo pendant l'analyse, quand c'est possible.
+
+## [0.1.1] - 2026-12-20
+
+L'installation ne se bloque plus.
+
+### Corrections
+
+- **L'installateur n'échoue plus sur `ffmpeg.exe`** (« erreur d'écriture du fichier »). La version livrée, trop récente, était bloquée par des antivirus ; elle est remplacée par une version stable et répandue.
+- Si un antivirus met quand même un outil en quarantaine, l'écran d'accueil l'indique et explique quoi faire.
+
+## [0.1.0] - 2026-12-18
+
+Première version.
+
+> Son installateur peut échouer sur `ffmpeg.exe` : prenez la 0.1.1 ou une version plus récente.
+
+### Nouveautés
+
+- **Assemblage automatique** de photos (JPEG, PNG, TIFF) ou d'une vidéo, avec le moteur Hugin.
+- **Vidéos filmées librement** : allers-retours, pauses, plusieurs rangées. PanoCraft choisit les images nettes et utiles.
+- **Panoramas à 360° et sphères** détectés automatiquement, sans raccord entre la gauche et la droite. L'export est reconnu comme *Photo Sphere*.
+- **Sept projections** (Auto, Plane, Cylindrique, Sphérique, Panini, Mercator, Petite planète) et réorientation en glissant l'image.
+- **Recadrage** automatique sans zone vide, ou libre.
+- **Remplissage des bords vides**, par IA (LaMa) ou en mode rapide.
+- **Export** JPEG, PNG ou TIFF en pleine résolution, et projet Hugin pour les retouches.
+- Tout se passe sur votre ordinateur : aucune photo n'est envoyée.

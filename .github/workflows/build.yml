@@ -59,6 +59,8 @@ jobs:
         working-directory: ui
       - run: npm run check && npm run build
         working-directory: ui
+      - name: The version has its changelog
+        run: python3 scripts/release_notes.py "$(jq -r .version src-tauri/tauri.conf.json)"
 
   # The real desktop app driven through WebDriver (tauri-driver) under Xvfb.
   app-e2e:
@@ -206,6 +208,10 @@ jobs:
         with:
           name: windows-test-panoramas
           path: out/
+      - name: Release notes, from CHANGELOG.md
+        if: steps.rel.outputs.create == 'true'
+        shell: bash
+        run: python scripts/release_notes.py "$(jq -r .version src-tauri/tauri.conf.json)" > notes.md
       - name: Release
         if: steps.rel.outputs.create == 'true'
         uses: softprops/action-gh-release@v2
@@ -213,9 +219,5 @@ jobs:
           tag_name: ${{ steps.rel.outputs.tag }}
           target_commitish: ${{ github.sha }}
           name: PanoCraft ${{ steps.rel.outputs.tag }}
-          generate_release_notes: true
-          body: |
-            Installateur Windows 10/11 (64 bits) : téléchargez `PanoCraft_*_x64-setup.exe` ci-dessous.
-            Aucun droit administrateur requis. L'installateur n'est pas signé : Windows SmartScreen peut demander « Exécuter quand même ».
-            Le modèle IA de complétion des bords (~200 Mo) est téléchargé au premier usage.
+          body_path: notes.md
           files: target/release/bundle/nsis/*.exe
