@@ -2872,7 +2872,7 @@ dependencies = [
 
 [[package]]
 name = "panocore"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -2889,7 +2889,7 @@ dependencies = [
 
 [[package]]
 name = "panocraft"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "image",
@@ -2906,7 +2906,7 @@ dependencies = [
 
 [[package]]
 name = "panocraft-cli"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "panocore",

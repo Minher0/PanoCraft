@@ -6,6 +6,10 @@ Les changements à venir s'écrivent sous « Non publié » ; `scripts/bump-vers
 
 ## [Non publié]
 
+## [0.5.1] - 2026-12-22
+
+Une correction pour les mises à jour sur Windows. Rien ne change sur Android.
+
 ### Corrections
 
 - **Windows : la recherche de mises à jour fonctionne aussi derrière un antivirus ou un réseau d'entreprise** qui inspecte les connexions.
