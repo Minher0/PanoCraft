@@ -21,8 +21,14 @@ tiff = "0.11"
 dirs = "6"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-22"], optional = true }
-ureq = { version = "3", default-features = false, features = ["native-tls", "gzip"], optional = true }
 sha2 = { version = "0.10", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-22", "directml"], optional = true }
+
+# (the system's TLS library is out of reach of native code on Android)
+[target.'cfg(not(target_os = "android"))'.dependencies]
+ureq = { version = "3", default-features = false, features = ["native-tls", "gzip"], optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"], optional = true }

@@ -51,6 +51,8 @@ conf() { # autotools: name, source folder, configure options…
 lib jpeg "$SRC/jpeg" -DENABLE_SHARED=OFF -DWITH_TURBOJPEG=OFF
 lib png "$SRC/png" -DPNG_SHARED=OFF -DPNG_TESTS=OFF -DPNG_TOOLS=OFF
 lib tiff "$SRC/tiff" -Dtiff-tools=OFF -Dtiff-tests=OFF -Dtiff-contrib=OFF -Dtiff-docs=OFF -Dlzma=OFF -Dzstd=OFF -Dwebp=OFF -Djbig=OFF -Dlerc=OFF -Dlibdeflate=OFF -Dcxx=OFF
+# (recent versions of CMake prefer this file, which wants a module of its own)
+rm -rf "$PREFIX/lib/cmake/tiff"
 lib expat "$SRC/expat/expat" -DEXPAT_BUILD_TOOLS=OFF -DEXPAT_BUILD_EXAMPLES=OFF -DEXPAT_BUILD_TESTS=OFF -DEXPAT_SHARED_LIBS=OFF
 lib exiv2 "$SRC/exiv2" -DEXIV2_BUILD_SAMPLES=OFF -DEXIV2_BUILD_EXIV2_COMMAND=OFF -DEXIV2_ENABLE_XMP=ON -DEXIV2_ENABLE_BROTLI=OFF -DEXIV2_ENABLE_INIH=OFF -DEXIV2_ENABLE_NLS=OFF -DEXIV2_ENABLE_BMFF=OFF
 lib fftw "$SRC/fftw" -DBUILD_TESTS=OFF $([ "$ABI" = arm64-v8a ] || echo -DENABLE_SSE2=ON)

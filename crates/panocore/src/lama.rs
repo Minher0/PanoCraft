@@ -45,7 +45,8 @@ pub fn download_model(ctx: &JobCtx) -> Result<PathBuf> {
     let tmp = dst.with_extension("part");
     ctx.report("download", "Téléchargement du modèle IA…", 0.0);
     // system TLS stack (SChannel on Windows): no bundled crypto library
-    let tls = ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).build();
+    let provider = if cfg!(target_os = "android") { ureq::tls::TlsProvider::Rustls } else { ureq::tls::TlsProvider::NativeTls };
+    let tls = ureq::tls::TlsConfig::builder().provider(provider).build();
     let agent: ureq::Agent = ureq::Agent::config_builder().tls_config(tls).build().into();
     let resp = agent.get(MODEL_URL).call().map_err(|e| anyhow!("téléchargement impossible : {e}"))?;
     let mut reader = resp.into_body().into_reader();

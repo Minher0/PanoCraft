@@ -1,7 +1,10 @@
 name: android
 
-# Trial: the engine on Android. Built once with the NDK, then run on a real
-# 64-bit ARM machine (its files are static: they need no Android around them).
+# Trial: the engine on Android. Its programs are built once with the NDK, for
+# phones (arm64) and for the emulator (x86_64). Then:
+# - the phone's programs run on a real 64-bit ARM machine (they are static:
+#   they need no Android around them), on the same files as the Windows tests;
+# - the application runs in an emulated Android.
 on:
   push:
     branches: ["claude/android-**"]
@@ -14,28 +17,30 @@ concurrency:
 jobs:
   engine:
     runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        abi: [arm64-v8a, x86_64]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
         id: engine
         with:
-          path: engine
-          key: android-engine-${{ hashFiles('android/**') }}
+          path: engine.tar
+          key: android-engine-${{ matrix.abi }}-${{ hashFiles('android/*.sh', 'android/engine/**') }}
       - if: steps.engine.outputs.cache-hit != 'true'
         run: sudo apt-get update && sudo apt-get install -y ninja-build perl
       - if: steps.engine.outputs.cache-hit != 'true'
         run: |
-          WORK=$PWD/android-work android/build.sh
-          mv android-work/arm64-v8a/engine engine
+          WORK=$PWD/android-work ABI=${{ matrix.abi }} android/build.sh
+          tar cf engine.tar -C android-work/${{ matrix.abi }} engine
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: android-build-logs
-          path: android-work/arm64-v8a/log/
-      - run: tar cf engine.tar engine
+          name: android-build-logs-${{ matrix.abi }}
+          path: android-work/${{ matrix.abi }}/log/
       - uses: actions/upload-artifact@v4
         with:
-          name: android-engine
+          name: android-engine-${{ matrix.abi }}
           path: engine.tar
 
   arm:
@@ -47,11 +52,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: actions/download-artifact@v4
         with:
-          name: android-engine
+          name: android-engine-arm64-v8a
       - run: |
           tar xf engine.tar
           nproc; free -h; lscpu | head -20
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg python3-numpy python3-pil
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg python3-numpy python3-pil time
           cargo build --release -p panocraft-cli --no-default-features
           python3 scripts/make_test_data.py testdata
       - name: Same tests as on Windows, with the Android engine
@@ -69,4 +74,50 @@ jobs:
         if: always()
         with:
           name: android-panoramas
+          path: out/
+
+  app:
+    needs: engine
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: android-engine-*
+          path: engines
+      - name: APK
+        run: |
+          export WORK=$PWD/android-work; mkdir -p "$WORK"
+          ln -s "$ANDROID_NDK_LATEST_HOME" "$WORK/android-ndk-runner"
+          for abi in arm64-v8a x86_64; do
+            mkdir -p "$WORK/$abi"; tar xf engines/android-engine-$abi/engine.tar -C "$WORK/$abi"
+            ABI=$abi android/app/build.sh "panocraft-essai-$abi.apk"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: panocraft-essai-apk
+          path: panocraft-essai-arm64-v8a.apk
+      - name: In an emulated Android
+        timeout-minutes: 25
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          sudo apt-get install -y --no-install-recommends python3-numpy python3-pil ffmpeg >/dev/null
+          python3 scripts/make_test_data.py testdata
+          export PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$(ls -d $ANDROID_HOME/cmdline-tools/*/bin | tail -1):$PATH
+          yes | sdkmanager --install emulator platform-tools "system-images;android-34;default;x86_64" >/dev/null
+          echo no | avdmanager create avd -n essai -k "system-images;android-34;default;x86_64" -d pixel_6
+          emulator -avd essai -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 6144 -cores 4 -partition-size 8192 >/dev/null 2>&1 &
+          adb wait-for-device; timeout 300 adb shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done'
+          android/app/try.sh panocraft-essai-x86_64.apk testdata/photos 0 1 out/photos
+          mkdir loop && cp testdata/video/loop360.mp4 loop/
+          android/app/try.sh panocraft-essai-x86_64.apk loop 1 0 out/video
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-app-test
           path: out/
