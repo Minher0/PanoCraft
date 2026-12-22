@@ -7,6 +7,10 @@
 
   /* content layer */
   --stage: #ececef;
+  /* the same, over what is left out of a frame (not color-mix(): older Android
+     web views turn it black) */
+  --veil: rgb(236 236 239 / 0.72);
+  --veil-thin: rgb(236 236 239 / 0.5);
   --well: #dfdfe4;
   --check-a: #dcdce1;
   --check-b: #e8e8ec;
@@ -88,6 +92,8 @@
 @media (prefers-color-scheme: dark) {
   :root {
     --stage: #121316;
+    --veil: rgb(18 19 22 / 0.72);
+    --veil-thin: rgb(18 19 22 / 0.5);
     --well: #0b0c0e;
     --check-a: #25272c;
     --check-b: #1e2024;

@@ -93,14 +93,14 @@
   .crop {
     position: absolute;
     outline: 1px solid var(--text);
-    box-shadow: 0 0 0 100vmax color-mix(in srgb, var(--stage) 72%, transparent);
+    box-shadow: 0 0 0 100vmax var(--veil);
     cursor: move;
     touch-action: none;
     transition: box-shadow var(--motion-default-effects);
   }
   /* what is left out shows better while the frame moves */
   .crop.active {
-    box-shadow: 0 0 0 100vmax color-mix(in srgb, var(--stage) 50%, transparent);
+    box-shadow: 0 0 0 100vmax var(--veil-thin);
   }
   .crop.fixed {
     outline: none;

@@ -344,7 +344,7 @@
     inset: 0;
     display: grid;
     place-items: center;
-    background: color-mix(in srgb, var(--stage) 70%, transparent);
+    background: var(--veil);
     box-shadow: inset 0 0 0 3px var(--accent);
     pointer-events: none;
     z-index: 35;

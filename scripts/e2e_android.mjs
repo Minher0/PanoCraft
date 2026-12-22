@@ -126,7 +126,7 @@ try {
   await sleep(900);
   shot("9-export");
   await touch(page, ".bare .primary");
-  await page.waitForSelector(".done", { timeout: 300000 });
+  await page.waitForSelector(".done[role=status]", { timeout: 300000 });
   await sleep(900);
   shot("10-exporte");
   const file = sh("ls /sdcard/Pictures/PanoCraft | head -1");
