@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ink">#FF121316</color>
-    <!-- as the page behind it: --stage in ui/src/app.css -->
+    <!-- as the page behind it (stage in ui/src/app.css) -->
     <color name="stage">#FFECECEF</color>
 </resources>
