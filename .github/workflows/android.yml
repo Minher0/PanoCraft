@@ -28,7 +28,7 @@ jobs:
           path: engine.tar
           key: android-engine-${{ matrix.abi }}-${{ hashFiles('android/*.sh', 'android/engine/**') }}
       - if: steps.engine.outputs.cache-hit != 'true'
-        run: sudo apt-get update && sudo apt-get install -y ninja-build perl
+        run: sudo apt-get update && sudo apt-get install -y ninja-build perl nasm
       - if: steps.engine.outputs.cache-hit != 'true'
         run: |
           WORK=$PWD/android-work ABI=${{ matrix.abi }} android/build.sh
@@ -106,7 +106,7 @@ jobs:
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
-          sudo apt-get install -y --no-install-recommends python3-numpy python3-pil ffmpeg >/dev/null
+          sudo apt-get update >/dev/null; sudo apt-get install -y --no-install-recommends python3-numpy python3-pil ffmpeg >/dev/null
           python3 scripts/make_test_data.py testdata
           export PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$(ls -d $ANDROID_HOME/cmdline-tools/*/bin | tail -1):$PATH
           yes | sdkmanager --install emulator platform-tools "system-images;android-34;default;x86_64" >/dev/null

@@ -77,36 +77,15 @@ pub fn render(engine: &Engine, job: &RenderJob, ctx: &JobCtx) -> Result<Canvas> 
     }
     let layer_names: Vec<String> = layers.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
     let bctx = ctx.sub(w_project, 0.95);
-    if layers.len() == 1 {
-        std::fs::copy(&layers[0], &out)?;
-    } else {
-        let mut ok = false;
-        if job.blender == Blender::Quality {
-            bctx.report("blend", "Fusion des images…", 0.0);
-            let mut a = vec!["--compression=LZW".to_string(), "-o".into(), "blend.tif".into()];
-            if job.wrap {
-                a.insert(0, "-w".into());
-            }
-            if layers.len() > MANY_LAYERS {
-                a.insert(0, "--primary-seam-generator=nearest-feature-transform".into());
-            }
-            a.extend(layer_names.iter().cloned());
-            let mut loaded = 0usize;
-            match engine.run("enblend", &a, job.dir, &bctx, &mut |l| {
-                if l.contains("loading next image") {
-                    // blending the one just loaded starts now
-                    bctx.count("blend", "Fusion des images…", loaded, layers.len(), "images");
-                    loaded += 1;
-                } else if l.contains("writing final output") {
-                    bctx.report("blend", "Écriture du panorama…", 1.0);
-                }
-            }) {
-                Ok(()) => ok = out.is_file(),
-                Err(e) if crate::job::is_cancelled(&e) => return Err(e),
-                Err(_) => {} // e.g. "excessive image overlap": verdandi copes with it
-            }
-        }
-        if !ok {
+    // Graph-cut seams follow the pictures best but, now and then, one of them is
+    // absurd and leaves a wide black hole. The older seams never do: the images
+    // are then blended again with them.
+    let quality = job.blender == Blender::Quality;
+    let mut old_seams = layers.len() > MANY_LAYERS;
+    let canvas = loop {
+        if layers.len() == 1 {
+            std::fs::copy(&layers[0], &out)?;
+        } else if !(quality && enblend(engine, job, &layer_names, old_seams, &out, &bctx)?) {
             bctx.report("blend", "Fusion des images…", 0.0);
             let mut a = vec!["--compression=LZW".to_string(), "--output=blend.tif".into()];
             if job.wrap {
@@ -115,20 +94,56 @@ pub fn render(engine: &Engine, job: &RenderJob, ctx: &JobCtx) -> Result<Canvas> 
             a.extend(layer_names.iter().cloned());
             engine.run("verdandi", &a, job.dir, &bctx, &mut |_| {})?;
         }
-    }
-    ctx.report("blend", "Vérification des raccords…", 0.95);
-    let mut canvas = imageops::read_positioned_tiff(&out, crop)?;
-    if layers.len() > 1 {
-        // a hole left is no reason to lose the panorama
-        let _ = mend::mend(&mut canvas, &layers, &|k| ctx.sub(0.95, 1.0).count("blend", "Vérification des raccords…", k, layers.len(), "images"));
-        ctx.check()?;
-    }
+        ctx.report("blend", "Vérification des raccords…", 0.95);
+        let mut canvas = imageops::read_positioned_tiff(&out, crop)?;
+        if layers.len() > 1 {
+            let retry = quality && !old_seams;
+            // a hole left is no reason to lose the panorama
+            let found = mend::mend(&mut canvas, &layers, retry, &|k| ctx.sub(0.95, 1.0).count("blend", "Vérification des raccords…", k, layers.len(), "images"));
+            ctx.check()?;
+            if let Ok(mend::Outcome::BadSeam) = found {
+                old_seams = true;
+                let _ = std::fs::remove_file(&out);
+                continue;
+            }
+        }
+        break canvas;
+    };
     for l in &layers {
         let _ = std::fs::remove_file(l);
     }
     let _ = std::fs::remove_file(&out);
     ctx.report("blend", "Fusion des images…", 1.0);
     Ok(canvas)
+}
+
+/// Blends the layers with enblend into `out`. False when it gives up (for
+/// instance "excessive image overlap"): verdandi copes with it.
+fn enblend(engine: &Engine, job: &RenderJob, layers: &[String], old_seams: bool, out: &Path, ctx: &JobCtx) -> Result<bool> {
+    ctx.report("blend", "Fusion des images…", 0.0);
+    let mut a = vec!["--compression=LZW".to_string(), "-o".into(), "blend.tif".into()];
+    if job.wrap {
+        a.insert(0, "-w".into());
+    }
+    if old_seams {
+        a.insert(0, "--primary-seam-generator=nearest-feature-transform".into());
+    }
+    a.extend(layers.iter().cloned());
+    let mut loaded = 0usize;
+    let done = engine.run("enblend", &a, job.dir, ctx, &mut |l| {
+        if l.contains("loading next image") {
+            // blending the one just loaded starts now
+            ctx.count("blend", "Fusion des images…", loaded, layers.len(), "images");
+            loaded += 1;
+        } else if l.contains("writing final output") {
+            ctx.report("blend", "Écriture du panorama…", 1.0);
+        }
+    });
+    match done {
+        Ok(()) => Ok(out.is_file()),
+        Err(e) if crate::job::is_cancelled(&e) => Err(e),
+        Err(_) => Ok(false),
+    }
 }
 
 /// The files written by [`project_images`], in order.

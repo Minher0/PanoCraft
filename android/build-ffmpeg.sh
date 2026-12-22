@@ -10,7 +10,7 @@ BIN=$(ls -d "${NDK%/}"/toolchains/llvm/prebuilt/*/bin)
 OUT=$WORK/$ABI
 case $ABI in
   arm64-v8a) T=aarch64-linux-android; ARCH=(--arch=aarch64) ;;
-  x86_64) T=x86_64-linux-android; ARCH=(--arch=x86_64 --disable-x86asm) ;;
+  x86_64) T=x86_64-linux-android; ARCH=(--arch=x86_64) ;;
 esac
 mkdir -p "$OUT/build/ffmpeg" "$OUT/log"
 cd "$OUT/build/ffmpeg"
