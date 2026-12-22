@@ -978,3 +978,97 @@ fn threads(files: &[PathBuf], bytes: f64) -> usize {
     let room = crate::job::free_memory().map_or(usize::MAX, |m| (m as f64 * 0.5 / each) as usize);
     cores.min(room).max(1)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    /// Writes pictures as nona does (cropped, with their position) and joins them.
+    fn join(name: &str, layers: Vec<(i64, i64, RgbaImage)>, w: i64, h: i64, wrap: bool) -> RgbaImage {
+        use tiff::encoder::{colortype, Rational, TiffEncoder};
+        use tiff::tags::Tag;
+        let dir = std::env::temp_dir().join(format!("panocraft_merge_{name}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut files = vec![];
+        for (k, (x, y, img)) in layers.iter().enumerate() {
+            let f = dir.join(format!("layer{k}.tif"));
+            let mut t = TiffEncoder::new(std::fs::File::create(&f).unwrap()).unwrap();
+            let mut i = t.new_image::<colortype::RGBA8>(img.width(), img.height()).unwrap();
+            i.resolution(tiff::tags::ResolutionUnit::Inch, Rational { n: 1, d: 1 });
+            i.encoder().write_tag(Tag::Unknown(286), Rational { n: *x as u32, d: 1 }).unwrap();
+            i.encoder().write_tag(Tag::Unknown(287), Rational { n: *y as u32, d: 1 }).unwrap();
+            i.write_data(img.as_raw()).unwrap();
+            files.push(f);
+        }
+        let out = merge(&files, CropLrtb { left: 0, right: w, top: 0, bottom: h }, wrap, &JobCtx::silent()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        out.to_rgba8()
+    }
+
+    /// Fine and broad detail, the same whatever the picture.
+    fn scene(x: i64, y: i64, w: i64) -> [f32; 3] {
+        let a = x.rem_euclid(w) as f32 / w as f32 * std::f32::consts::TAU;
+        let grain = ((x.rem_euclid(w) * 7919 + y * 104_729) % 41) as f32;
+        [120.0 + 50.0 * a.sin() + grain, 110.0 + 40.0 * (a * 3.0).cos() + 0.02 * y as f32 + grain, 90.0 + grain]
+    }
+
+    fn cut(x: i64, y: i64, w: u32, h: u32, whole: i64, more: f32) -> (i64, i64, RgbaImage) {
+        (x, y, RgbaImage::from_fn(w, h, |i, j| {
+            let c = scene(x + i as i64, y + j as i64, whole);
+            Rgba([(c[0] + more) as u8, (c[1] + more) as u8, (c[2] + more) as u8, 255])
+        }))
+    }
+
+    #[test]
+    fn gives_back_what_the_pictures_agree_on() {
+        // larger than a tile, of a size that divides by nothing
+        let (w, h) = (1701, 917);
+        let out = join("same", vec![cut(0, 0, 900, 917, w, 0.0), cut(701, 0, 1000, 600, w, 0.0), cut(650, 420, 1051, 497, w, 0.0)], w, h, false);
+        for (x, y, p) in out.enumerate_pixels() {
+            let c = scene(x as i64, y as i64, w);
+            assert!(p[3] == 255 && (0..3).all(|k| (p[k] as f32 - c[k]).abs() <= 2.1), "{x} {y}: {p:?} {c:?}");
+        }
+    }
+
+    #[test]
+    fn exposures_meet_without_a_step_even_across_the_border() {
+        let (w, h) = (2000i64, 500i64);
+        let flat = |x: i64, w: u32, v: u8| (x, 0, RgbaImage::from_pixel(w, h as u32, Rgba([v, v, v, 255])));
+        let out = join("step", vec![flat(0, 900, 100), flat(700, 900, 130), flat(1400, 600, 112)], w, h, true);
+        for y in [0, 250, 499] {
+            for x in 0..w as u32 {
+                let (a, b) = (out.get_pixel(x, y)[0] as i32, out.get_pixel((x + 1) % w as u32, y)[0] as i32);
+                assert!((a - b).abs() <= 2, "{x} {y}: {a} {b}");
+            }
+        }
+        // …and each keeps its own tone far from the others
+        assert!((out.get_pixel(1150, 250)[0] as i32 - 130).abs() < 9);
+    }
+
+    #[test]
+    fn seams_go_round_what_moved() {
+        // someone stands across the middle of the overlap, in one picture only
+        let (w, h) = (1200i64, 600i64);
+        let mut a = cut(0, 0, 750, 600, w, 0.0);
+        for (x, y, p) in a.2.enumerate_pixels_mut() {
+            if (560..640).contains(&x) && (200..450).contains(&y) {
+                *p = Rgba([250, 20, 20, 255]);
+            }
+        }
+        let out = join("moved", vec![a, cut(450, 0, 750, 600, w, 0.0)], w, h, false);
+        let red = out.pixels().filter(|p| p[0] > 200 && p[1] < 60).count();
+        let whole = 80 * 250;
+        assert!(red == 0 || red > whole * 9 / 10, "{red} sur {whole}");
+    }
+
+    #[test]
+    fn nothing_where_nothing_was_taken() {
+        let (w, h) = (900i64, 700i64);
+        let out = join("hole", vec![cut(0, 50, 500, 400, w, 0.0), cut(300, 200, 500, 450, w, 6.0)], w, h, false);
+        for (x, y, p) in out.enumerate_pixels() {
+            let inside = (x < 500 && (50..450).contains(&y)) || ((300..800).contains(&x) && (200..650).contains(&y));
+            assert_eq!(p[3] == 255, inside, "{x} {y}");
+        }
+    }
+}

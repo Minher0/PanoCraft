@@ -1230,10 +1230,13 @@ pub fn refine(pto: &mut Pto, images: &[PathBuf], used: &[usize], turning: Option
     // pixels per radian: of the original pictures, of the reduced ones
     let full = used.iter().map(|&i| model.lenses[model.lens[i]].focal()).fold(0.0, f64::max);
     let scale = used.iter().map(|&i| model.lenses[model.lens[i]].focal() * fine[i].s).fold(0.0, f64::max);
-    let step = |s: f64| 0.8 * PATCH as f64 / s;
+    // small pictures: points closer together, or there would be too few
+    let side = used.iter().map(|&i| fine[i].w.max(fine[i].h)).max().unwrap_or(0);
+    let step = |s: f64| 0.8 * PATCH as f64 / s * (side as f64 / 1200.0).clamp(0.45, 1.0);
+    let (rough, rough_scale) = if side >= 1200 { (&coarse, scale / 2.0) } else { (&fine, scale) };
 
     // --- lens, sensor, orientations
-    let first = consistent(measure(&model, &coarse, &used, step(scale / 2.0) * 0.7, scale / 2.0, 0.0, full, ctx), &model, full);
+    let first = consistent(measure(&model, rough, &used, step(rough_scale) * 0.7, rough_scale, 0.0, full, ctx), &model, full);
     ctx.check()?;
     // too little in common to conclude anything
     if first.len() < 12 * used.len().max(4) {
@@ -1241,7 +1244,7 @@ pub fn refine(pto: &mut Pto, images: &[PathBuf], used: &[usize], turning: Option
     }
     report.before = quantiles(&first);
     if tamed && hugin.lenses.iter().all(sane) {
-        report.before = quantiles(&consistent(measure(&hugin, &coarse, &used, step(scale / 2.0) * 0.7, scale / 2.0, 0.0, full, ctx), &hugin, full));
+        report.before = quantiles(&consistent(measure(&hugin, rough, &used, step(rough_scale) * 0.7, rough_scale, 0.0, full, ctx), &hugin, full));
     }
     tell("premières mesures", first.len());
     let original = model.clone();
@@ -1318,4 +1321,133 @@ pub fn refine(pto: &mut Pto, images: &[PathBuf], used: &[usize], turning: Option
         }
     }
     Ok((report, paths))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Something to look at in every direction, the same from all the pictures.
+    fn scenery(d: V3) -> f64 {
+        let dice = |x: i64, y: i64, z: i64| {
+            let mut h = (x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663) ^ z.wrapping_mul(83_492_791)) as u64;
+            h = (h ^ (h >> 13)).wrapping_mul(0x5851_f42d_4c95_7f2d);
+            ((h >> 40) & 0xffff) as f64 / 65535.0 - 0.5
+        };
+        let mut v = 0.0;
+        for f in [18.0, 41.0, 90.0] {
+            let p = d.map(|c| c * f + 100.0);
+            let (b, t) = (p.map(|c| c.floor() as i64), p.map(|c| { let u = c - c.floor(); u * u * (3.0 - 2.0 * u) }));
+            for k in 0..8i64 {
+                let o = [k & 1, k >> 1 & 1, k >> 2];
+                v += (0..3).map(|c| if o[c] == 1 { t[c] } else { 1.0 - t[c] }).product::<f64>() * dice(b[0] + o[0], b[1] + o[1], b[2] + o[2]);
+            }
+        }
+        128.0 + 110.0 * v
+    }
+
+    struct Scene {
+        truth: Model,
+        dir: PathBuf,
+        files: Vec<PathBuf>,
+    }
+
+    /// Pictures of 640×480 taken as `truth` says; `near`: how much what is near
+    /// moves in each of them.
+    fn shoot(name: &str, truth: Model, near: impl Fn(usize, V3) -> V3 + Sync) -> Scene {
+        let dir = std::env::temp_dir().join(format!("panocraft_refine_{name}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<PathBuf> = (0..truth.cams.len())
+            .into_par_iter()
+            .map(|i| {
+                let l = truth.lenses[truth.lens[i]];
+                let img = image::RgbImage::from_fn(l.w as u32, l.h as u32, |x, y| {
+                    let d = truth.unproject(i, [x as f64 + 0.5, y as f64 + 0.5]);
+                    let v = scenery(rot::normalize(rot::add(d, near(i, d)))).round().clamp(0.0, 255.0) as u8;
+                    image::Rgb([v, v, v])
+                });
+                let f = dir.join(format!("p{i}.png"));
+                img.save(&f).unwrap();
+                f
+            })
+            .collect();
+        Scene { truth, dir, files }
+    }
+
+    fn camera(p: [f64; 6], cams: Vec<M3>) -> Model {
+        let lens = Lens { fisheye: false, w: 640.0, h: 480.0, p };
+        let n = cams.len();
+        Model { lenses: vec![lens], lens: vec![0; n], cams, speed: vec![[0.0; 3]; n], sideways: false, readout: 0.0, mesh: vec![Mesh::new(640.0, 480.0); n] }
+    }
+
+    fn ring(n: usize) -> Vec<M3> {
+        (0..n).map(|i| rot::from_hugin(i as f64 * 360.0 / n as f64, if i % 2 == 0 { 8.0 } else { -8.0 }, 0.0)).collect()
+    }
+
+    /// The project Hugin would have made of it, a little off.
+    fn project(s: &Scene, v: f64) -> Pto {
+        let mut t = String::from("p f2 w3000 h1500 v360  n\"TIFF_m\"\nm i0\n");
+        for i in 0..s.files.len() {
+            let off = |k: usize| 0.35 * ((i * 5 + k * 3) as f64).sin();
+            let (y, p, r) = rot::to_hugin(&s.truth.cams[i]);
+            t += &format!("i w640 h480 f0 v{} a0 b0 c0 d0 e0 y{} p{} r{} n\"{}\"\n", if i == 0 { v.to_string() } else { "=0".into() }, y + off(0), p + off(1), r + off(2), s.files[i].display());
+        }
+        Pto::parse(&t)
+    }
+
+    fn run(s: &Scene, v: f64, turning: Option<Turning>) -> (Report, Pto, Vec<Option<PathBuf>>) {
+        let mut pto = project(s, v);
+        let used: Vec<usize> = (0..s.files.len()).collect();
+        let (r, paths) = refine(&mut pto, &s.files, &used, turning.as_ref(), &s.dir, &JobCtx::silent()).unwrap();
+        (r, pto, paths)
+    }
+
+    #[test]
+    fn finds_the_lens() {
+        let s = shoot("lens", camera([70.0, -0.01, -0.06, 0.05, 3.0, -2.0], ring(12)), |_, _| [0.0; 3]);
+        let (r, pto, paths) = run(&s, 71.5, None);
+        assert!(r.before.0 > 1.0 && r.fitted.0 < 0.3 && r.after.1 < 0.6, "{r:?}");
+        assert!((pto.image_f64(5, "v").unwrap() - 70.0).abs() < 0.6);
+        // straightened pictures are what the project says they are
+        assert!(paths.iter().flatten().count() == r.changed);
+        std::fs::remove_dir_all(&s.dir).unwrap();
+    }
+
+    #[test]
+    fn finds_the_time_the_sensor_takes() {
+        let mut truth = camera([70.0, 0.0, 0.0, 0.0, 0.0, 0.0], ring(12));
+        truth.speed = (0..12).map(|i| [0.2, if i % 3 == 0 { 1.2 } else { -0.7 }, 0.1]).collect();
+        truth.readout = 0.018;
+        let speed = truth.speed.clone();
+        let s = shoot("sensor", truth, |_, _| [0.0; 3]);
+        let (r, ..) = run(&s, 70.5, Some(Turning { speed, sideways: false }));
+        assert!((r.readout_ms - 18.0).abs() < 2.5 && r.after.1 < 0.6, "{r:?}");
+        std::fs::remove_dir_all(&s.dir).unwrap();
+    }
+
+    #[test]
+    fn makes_up_for_what_is_near() {
+        // the ground moves by a few pixels from one picture to the other
+        let s = shoot("near", camera([70.0, 0.0, 0.0, 0.0, 0.0, 0.0], ring(12)), |i, d| {
+            let near = (0.15 - d[2]).clamp(0.0, 0.4) * 0.035;
+            [near * (i as f64 * 1.7).sin(), near * (i as f64 * 2.3).cos(), 0.0]
+        });
+        let (r, ..) = run(&s, 70.0, None);
+        assert!(r.fitted.1 > 1.5 && r.after.0 < 0.35 && r.after.1 < 0.5 * r.fitted.1, "{r:?}");
+        std::fs::remove_dir_all(&s.dir).unwrap();
+    }
+
+    #[test]
+    fn leaves_plain_pictures_alone() {
+        let dir = std::env::temp_dir().join(format!("panocraft_refine_plain_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<PathBuf> = (0..3).map(|i| dir.join(format!("{i}.png"))).collect();
+        files.iter().for_each(|f| image::RgbImage::from_pixel(640, 480, image::Rgb([120, 150, 200])).save(f).unwrap());
+        let text = |i: usize| format!("i w640 h480 f0 v60 a0 b0 c0 d0 e0 y{} p0 r0 n\"{}\"\n", i * 25, files[i].display());
+        let mut pto = Pto::parse(&format!("p f2 w3000 h1500 v360\n{}{}{}", text(0), text(1), text(2)));
+        let was = pto.to_text();
+        let (r, paths) = refine(&mut pto, &files, &[0, 1, 2], None, &dir, &JobCtx::silent()).unwrap();
+        assert!(r.changed == 0 && paths.iter().all(Option::is_none) && pto.to_text() == was);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
