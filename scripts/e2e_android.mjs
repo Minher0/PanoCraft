@@ -8,7 +8,18 @@ import { join } from "node:path";
 const [apk, photos, out] = process.argv.slice(2);
 const PKG = "app.panocraft";
 mkdirSync(out, { recursive: true });
-const adb = (...a) => execFileSync("adb", a, { encoding: "utf8", maxBuffer: 1 << 28 });
+/** (the link with the emulator drops now and then) */
+function adb(...a) {
+  for (let k = 0; ; k++) {
+    try {
+      return execFileSync("adb", a, { encoding: "utf8", maxBuffer: 1 << 28 });
+    } catch (e) {
+      if (k === 4 || !/closed|offline|no devices|not found/.test(`${e.stderr}`)) throw e;
+      execFileSync("sleep", ["3"]);
+      execFileSync("timeout", ["60", "adb", "wait-for-device"]);
+    }
+  }
+}
 const sh = (c) => adb("shell", c).trim();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const shot = (name) => writeFileSync(join(out, `${name}.png`), execFileSync("adb", ["exec-out", "screencap", "-p"], { maxBuffer: 1 << 28 }));
@@ -38,13 +49,14 @@ async function attach() {
   return page;
 }
 
+let page;
 try {
   adb("root");
   await sleep(4000);
   adb("wait-for-device");
   adb("install", "-r", "-g", apk);
   sh(`am start -W -n ${PKG}/.MainActivity`);
-  let page = await attach();
+  page = await attach();
   await page.waitForSelector(".library h1");
   await sleep(1500);
   shot("1-bibliotheque-vide");
@@ -57,10 +69,12 @@ try {
   for (const f of readdirSync(photos)) adb("push", join(photos, f), `${dir}/${f}`);
   sh(`chown -R $(stat -c %u:%g /data/data/${PKG}) /data/data/${PKG}/cache/import && restorecon -R /data/data/${PKG}/cache/import`);
   await touch(page, ".new");
-  await sleep(700);
+  await page.waitForSelector(".sheet .menu", { timeout: 20000 });
+  await sleep(900);
   shot("2-nouveau");
-  sh("input tap 400 300");
-  await sleep(600);
+  sh("input keyevent KEYCODE_BACK");
+  await page.waitForSelector(".sheet", { state: "detached", timeout: 20000 });
+  check(await page.locator(".library").count(), "le bouton retour ferme la feuille");
   await page.evaluate((f) => window.__panocraftOpen(f), readdirSync(photos).map((f) => `${dir}/${f}`));
   await page.waitForSelector(".sources .go");
   await sleep(1200);
@@ -143,6 +157,9 @@ try {
   process.exit(0);
 } catch (e) {
   console.log("ECHEC", e.message);
+  try {
+    console.log("a l'ecran :", (await page.evaluate(() => document.body.innerText)).slice(0, 1500));
+  } catch {}
   try {
     shot("echec");
     console.log(adb("logcat", "-d", "-t", "400").split("\n").filter((l) => /panocraft|Tauri|chromium|AndroidRuntime|libc|DEBUG/i.test(l)).slice(-60).join("\n"));

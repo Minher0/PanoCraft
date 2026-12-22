@@ -144,11 +144,12 @@ jobs:
           py/bin/python scripts/make_test_data.py testdata
           export PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$(ls -d $ANDROID_HOME/cmdline-tools/*/bin | tail -1):$PATH
           export ANDROID_AVD_HOME=$HOME/avd; mkdir -p "$ANDROID_AVD_HOME" out
-          (yes || true) | sdkmanager --install emulator platform-tools "system-images;android-35;google_apis;x86_64" >/dev/null
-          echo no | avdmanager create avd -n essai -k "system-images;android-35;google_apis;x86_64" -d pixel_6
-          nohup emulator -avd essai -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics -gpu swiftshader_indirect -memory 8192 -cores 4 -partition-size 8000 > out/emulator.log 2>&1 &
+          (yes || true) | sdkmanager --install emulator platform-tools "system-images;android-34;default;x86_64" >/dev/null
+          echo no | avdmanager create avd -n essai -k "system-images;android-34;default;x86_64" -d pixel_6
+          nohup emulator -avd essai -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics -gpu swiftshader_indirect -memory 6144 -cores 4 -partition-size 8000 > out/emulator.log 2>&1 &
           timeout 120 adb wait-for-device || { tail -40 out/emulator.log; exit 1; }
           timeout 300 adb shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done' || { tail -40 out/emulator.log; exit 1; }
+          sleep 20 # the first start goes on for a while after "completed"
           npm install --no-save --no-audio --no-fund playwright-core
           node scripts/e2e_android.mjs panocraft-emulator.apk testdata/photos out
       - uses: actions/upload-artifact@v4
