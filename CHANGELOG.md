@@ -25,6 +25,10 @@ Toute l'interface est refaite : le panorama occupe la fenêtre, les réglages fl
 - Tous les choix se font aussi au clavier, avec les flèches.
 - Les réglages de Windows sur le contraste élevé, la transparence et les animations sont respectés.
 
+### Corrections
+
+- Sur un petit écran, la fenêtre s'ouvre à la taille de la place disponible : les réglages du bas ne passent plus sous la barre des tâches.
+
 ## [0.3.0] - 2026-12-22
 
 Onglets, projets à enregistrer, et une progression qui dit vraiment où elle en est.
