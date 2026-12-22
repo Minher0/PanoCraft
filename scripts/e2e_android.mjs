@@ -23,9 +23,10 @@ function adb(...a) {
 const sh = (c) => adb("shell", c).trim();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const shot = (name) => writeFileSync(join(out, `${name}.png`), execFileSync("adb", ["exec-out", "screencap", "-p"], { maxBuffer: 1 << 28 }));
+let wrong = 0;
 const check = (ok, what) => {
   console.log(ok ? "ok   " : "ECHEC", what);
-  if (!ok) throw new Error(what);
+  if (!ok) wrong++;
 };
 
 /** A real finger, where the element is on the screen. */
@@ -88,7 +89,7 @@ try {
   shot("4-calcul");
   sh("input keyevent KEYCODE_HOME");
   await sleep(2500);
-  const note = sh("dumpsys notification --noredact | grep -A25 'pkg=app.panocraft' | grep -E 'android.title|android.progress=|android.text' | head -3");
+  const note = sh("dumpsys notification --noredact | grep -A120 'NotificationRecord.*pkg=app.panocraft' | grep -E 'android.title|android.progress=|android.text' | head -3");
   console.log(note);
   check(/android\.title/.test(note), "notification du travail en cours");
   check(sh(`dumpsys activity services ${PKG}`).includes("isForeground=true"), "service au premier plan");
@@ -153,8 +154,8 @@ try {
     await sleep(800);
     shot("12-ia");
   }
-  console.log("TOUT EST BON");
-  process.exit(0);
+  console.log(wrong ? `${wrong} verification(s) ratee(s)` : "TOUT EST BON");
+  process.exit(wrong ? 1 : 0);
 } catch (e) {
   console.log("ECHEC", e.message);
   try {

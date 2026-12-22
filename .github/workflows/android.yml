@@ -110,7 +110,8 @@ jobs:
           path: engines
       - run: npm ci
         working-directory: ui
-      - name: Build, for the emulator then for phones
+      - name: Build, for the emulator
+        id: emulator
         run: |
           export WORK=$PWD/android-work NDK_HOME=$ANDROID_NDK_LATEST_HOME
           L=src-tauri/gen/android/app/src/main/jniLibs O=src-tauri/gen/android/app/build/outputs/apk/universal
@@ -120,19 +121,6 @@ jobs:
           ABI=x86_64 android/jni.sh
           ui/node_modules/.bin/tauri android build --ci --debug --apk --target x86_64
           cp $O/debug/*.apk panocraft-emulator.apk
-          rm -rf "$L"
-          ABI=arm64-v8a android/jni.sh
-          ui/node_modules/.bin/tauri android build --ci --apk --target aarch64
-          # signed for a trial only: the key is made here and forgotten
-          keytool -genkeypair -keystore essai.keystore -storepass panocraft -alias essai -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=PanoCraft essai"
-          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          "$BT/zipalign" -f -p 4 $O/release/*.apk aligned.apk
-          "$BT/apksigner" sign --ks essai.keystore --ks-pass pass:panocraft --out PanoCraft-android.apk aligned.apk
-          ls -la ./*.apk
-      - uses: actions/upload-artifact@v4
-        with:
-          name: panocraft-android-apk
-          path: PanoCraft-android.apk
       - name: In an emulated Android
         timeout-minutes: 35
         env:
@@ -157,3 +145,22 @@ jobs:
         with:
           name: android-app-test
           path: out/
+      - name: Build, for phones
+        if: always() && steps.emulator.outcome == 'success'
+        run: |
+          export WORK=$PWD/android-work NDK_HOME=$ANDROID_NDK_LATEST_HOME
+          L=src-tauri/gen/android/app/src/main/jniLibs O=src-tauri/gen/android/app/build/outputs/apk/universal
+          rm -rf "$L"
+          ABI=arm64-v8a android/jni.sh
+          ui/node_modules/.bin/tauri android build --ci --apk --target aarch64
+          # signed for a trial only: the key is made here and forgotten
+          keytool -genkeypair -keystore essai.keystore -storepass panocraft -alias essai -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=PanoCraft essai"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/zipalign" -f -p 4 $O/release/*.apk aligned.apk
+          "$BT/apksigner" sign --ks essai.keystore --ks-pass pass:panocraft --out PanoCraft-android.apk aligned.apk
+          ls -la ./*.apk
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: panocraft-android-apk
+          path: PanoCraft-android.apk

@@ -79,7 +79,7 @@ class WorkService : Service() {
         manager.createNotificationChannel(NotificationChannel(CHANNEL, "Panorama en cours", NotificationManager.IMPORTANCE_LOW))
       }
       val open = PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-      return Notification.Builder(context, CHANNEL)
+      val note = Notification.Builder(context, CHANNEL)
         .setSmallIcon(R.drawable.ic_work)
         .setContentTitle(s?.title ?: "PanoCraft")
         .setContentText(s?.text ?: "")
@@ -87,7 +87,9 @@ class WorkService : Service() {
         .setContentIntent(open)
         .setOngoing(true)
         .setOnlyAlertOnce(true)
-        .build()
+      // (Android would otherwise wait ten seconds before showing it)
+      if (Build.VERSION.SDK_INT >= 31) note.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+      return note.build()
     }
   }
 }

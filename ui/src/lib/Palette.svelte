@@ -45,6 +45,11 @@
     font-size: 12px;
     white-space: nowrap;
   }
+  @media (max-width: 699px) {
+    .caption > :global(.num:last-child) {
+      white-space: nowrap;
+    }
+  }
   .action {
     display: grid;
     margin-top: 8px;
@@ -80,6 +85,8 @@
       display: none;
     }
     .caption {
+      flex-wrap: wrap;
+      gap: 0 var(--s-4);
       min-height: 34px;
       white-space: normal;
       font-size: 13px;
