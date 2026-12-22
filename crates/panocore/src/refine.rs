@@ -399,7 +399,6 @@ fn across(d: V3) -> (V3, V3) {
 /// Compares the pictures wherever two of them show the same direction, on
 /// points about `step` radians apart. `scale`: pixels of the patches per radian.
 fn measure(model: &Model, grey: &[Grey], used: &[usize], step: f64, scale: f64, turn: f64, full: f64, ctx: &JobCtx) -> Vec<Obs> {
-    let count = ((4.0 * std::f64::consts::PI / (step * step)) as usize).clamp(500, 60_000);
     let matcher = Matcher::new();
     let forward: Vec<V3> = model.cams.iter().map(rot::forward).collect();
     let corner: Vec<f64> = (0..model.cams.len())
@@ -408,6 +407,15 @@ fn measure(model: &Model, grey: &[Grey], used: &[usize], step: f64, scale: f64, 
             [[0.0, 0.0], [l.w, 0.0], [0.0, l.h], [l.w, l.h]].iter().map(|c| l.unproject(*c)[2]).fold(1.0, f64::min)
         })
         .collect();
+    // the part of the sphere they show: a disc around their mean direction
+    let axis = rot::normalize(used.iter().fold([0.0; 3], |s, &i| rot::add(s, forward[i])));
+    let edge = used
+        .iter()
+        .map(|&i| (rot::dot(axis, forward[i]).clamp(-1.0, 1.0).acos() + corner[i].clamp(-1.0, 1.0).acos()).min(std::f64::consts::PI).cos())
+        .fold(1.0, f64::min);
+    let edge = if axis.iter().all(|v| v.is_finite()) { edge } else { -1.0 };
+    let (right, down) = across(axis);
+    let count = ((2.0 * std::f64::consts::PI * (1.0 - edge) / (step * step)) as usize).clamp(200, 60_000);
     (0..count)
         .into_par_iter()
         .flat_map_iter(|k| {
@@ -416,10 +424,10 @@ fn measure(model: &Model, grey: &[Grey], used: &[usize], step: f64, scale: f64, 
                 return out;
             }
             // evenly over the sphere (golden spiral)
-            let z = 1.0 - 2.0 * (k as f64 + 0.5) / count as f64;
+            let z = 1.0 - (1.0 - edge) * (k as f64 + 0.5) / count as f64;
             let t = k as f64 * 2.399_963_229_728_653 + turn;
             let r = (1.0 - z * z).sqrt();
-            let dir = [r * t.cos(), r * t.sin(), z];
+            let dir = rot::add(rot::scale(axis, z), rot::add(rot::scale(right, r * t.cos()), rot::scale(down, r * t.sin())));
             let mut seen: Vec<(f64, usize)> = used.iter().copied().filter_map(|i| { let c = rot::dot(dir, forward[i]); (c > corner[i] - 1e-6).then_some((-c, i)) }).collect();
             if seen.len() < 2 {
                 return out;

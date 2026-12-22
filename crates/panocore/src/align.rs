@@ -718,7 +718,14 @@ pub fn level(pto: &mut Pto) {
 /// the camera on its side has the roll written in it.
 fn level_photos(pto: &mut Pto, read: &Pto) {
     let main = pto.connected_groups().into_iter().next().unwrap_or_default();
-    let upright: Vec<M3> = main.iter().filter_map(|&i| Some(rot::mul(&rot::transpose(&rot::from_hugin(0.0, 0.0, read.image_f64(i, "r").unwrap_or(0.0))), &cam_of(pto, i)?))).collect();
+    let straight = rot::from_hugin(0.0, 0.0, 0.0);
+    let upright: Vec<M3> = main
+        .iter()
+        .filter_map(|&i| {
+            let rolled = rot::from_hugin(0.0, 0.0, read.image_f64(i, "r").unwrap_or(0.0));
+            Some(rot::mul(&rot::mul(&straight, &rot::transpose(&rolled)), &cam_of(pto, i)?))
+        })
+        .collect();
     if !upright.is_empty() {
         turn_upright(pto, rot::level_up(&upright));
     }
@@ -1006,6 +1013,30 @@ pub fn info_of(pto: &Pto) -> Result<PanoInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photos_end_up_upright() {
+        // held normally, then with the camera on its side (as its EXIF tells),
+        // the whole placed anyhow
+        for roll in [0.0, 90.0] {
+            let read = Pto::parse(&format!("p f2 w100 h50 v360\n{}", (0..5).map(|_| format!("i w40 h30 f0 v60 r{roll} p0 y0 n\"a.jpg\"\n")).collect::<String>()));
+            let any = rot::transpose(&rot::from_hugin(20.0, 65.0, 130.0));
+            let mut t = String::from("p f2 w100 h50 v360\n");
+            for i in 0..5 {
+                let (y, p, r) = rot::to_hugin(&rot::mul(&rot::from_hugin(i as f64 * 40.0, -10.0, roll), &any));
+                t += &format!("i w40 h30 f0 v60 r{r} p{p} y{y} n\"a.jpg\"\n");
+            }
+            for i in 0..4 {
+                t += &format!("c n{i} N{} x1 y1 X1 Y1 t0\n", i + 1);
+            }
+            let mut pto = Pto::parse(&t);
+            level_photos(&mut pto, &read);
+            for i in 0..5 {
+                let (_, p, r) = rot::to_hugin(&cam_of(&pto, i).unwrap());
+                assert!((p + 10.0).abs() < 0.5 && (r - roll).abs() < 0.5, "{i}: {p} {r}");
+            }
+        }
+    }
 
     #[test]
     fn threads_of_cpfind_on_a_phone() {
