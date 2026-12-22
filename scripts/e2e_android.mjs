@@ -1,6 +1,8 @@
 // Drives the real application in an Android emulator (or a rooted device) with
 // a debug build: node scripts/e2e_android.mjs app-debug.apk <photos> <out>
 import { _android as android } from "playwright-core";
+import { createHash } from "node:crypto";
+import { createServer } from "node:http";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -166,16 +168,16 @@ try {
   await sleep(1500);
   check(!(await page.locator(".error").count()), "projet rouvert");
 
-  // filling by the AI model (200 MB the first time)
-  if (process.env.AI) {
+  // the holes filled
+  {
     await touch(page, '[role=tab]:has-text("Recadrage")');
     await touch(page, '[role=radio]:has-text("Tout le contenu")');
     const t2 = Date.now();
-    await page.waitForSelector("img.fill", { timeout: 900000 });
-    console.log(`rempli en ${Math.round((Date.now() - t2) / 1000)} s :`, await page.locator(".facts").innerText());
+    await page.waitForSelector("img.fill", { timeout: 60000 });
+    console.log(`rempli en ${Date.now() - t2} ms :`, await page.locator(".facts").innerText());
     await sleep(800);
-    shot("12-ia");
-    // the picture itself: what the model invents is never black here
+    shot("12-rempli");
+    // the picture itself: what is put in the holes is never black here
     const at = sh(`find /data/data/${PKG}/ -name 'fill_*.png' | tail -1`);
     adb("pull", at, join(out, "rempli.png"));
     const black = await page.evaluate(async (b64) => {
@@ -227,6 +229,49 @@ try {
     await sleep(2000);
     shot("15-panorama-heic");
     check(!(await page.locator(".error").count()), "panorama de photos HEIC");
+  }
+  // a newer version, as GitHub would offer it, installed from the application
+  if (process.env.NEWER) {
+    const file = readFileSync(process.env.NEWER);
+    const at = "http://127.0.0.1:8765";
+    const name = "PanoCraft_9.0.0_android.apk";
+    const release = { tag_name: "v9.0.0", body: "### Corrections\n\n- **Une chose** corrig\u00e9e.\n\n## Installation\n\nrien", assets: [{ name, size: file.length, digest: `sha256:${createHash("sha256").update(file).digest("hex")}`, browser_download_url: `${at}/${name}` }] };
+    // (adb blocks this process: the server needs its own turns, see `sleep`)
+    const server = createServer((q, r) => r.end(q.url.endsWith(".apk") ? file : JSON.stringify(release))).listen(8765, "127.0.0.1");
+    adb("reverse", "tcp:8765", "tcp:8765");
+    const version = () => sh(`dumpsys package ${PKG} | grep -m1 versionName`);
+    console.log("avant :", version());
+    const before = sh(`ls /data/data/${PKG}/files/projets`);
+    sh(`am force-stop ${PKG}`);
+    sh(`echo ${at}/latest > /data/data/${PKG}/updates.txt && chown $(stat -c %u:%g /data/data/${PKG}) /data/data/${PKG}/updates.txt && restorecon /data/data/${PKG}/updates.txt`);
+    sh(`am start -W -n ${PKG}/.MainActivity`);
+    page = await attach();
+    await page.waitForSelector(".update .install");
+    await touch(page, '.update button:has-text("Ce qui change")');
+    await sleep(700);
+    shot("16-mise-a-jour");
+    await touch(page, ".update .install");
+    // Android's own screens: this source must be allowed once, then it asks
+    let asked = 0;
+    for (let i = 0; i < 40 && !version().includes("9.0.0"); i++) {
+      await sleep(1500);
+      const label = [/^(settings|param\u00e8tres)$/i, /^allow from this source$/i, /^(update|install|mettre \u00e0 jour|installer)$/i].map((r) => [r, seen(r)]).find(([, p]) => p);
+      if (!label) continue;
+      shot(`17-android-${++asked}`);
+      sh(`input tap ${label[1].join(" ")}`);
+      if (/allow/.test(label[0].source)) {
+        await sleep(1000);
+        sh("input keyevent KEYCODE_BACK");
+      }
+    }
+    check(version().includes("9.0.0"), `mise a jour installee : ${version()}`);
+    check(sh(`ls /data/data/${PKG}/files/projets`) === before && before.length > 0, "les projets sont toujours la");
+    sh(`am start -W -n ${PKG}/.MainActivity`);
+    page = await attach();
+    await page.waitForSelector(".library li");
+    await sleep(1500);
+    shot("18-apres-mise-a-jour");
+    server.close();
   }
   console.log(wrong ? `${wrong} verification(s) ratee(s)` : "TOUT EST BON");
   process.exit(wrong ? 1 : 0);

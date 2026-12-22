@@ -5,7 +5,6 @@
     engine/hugin/bin        Hugin command line tools + enblend/verdandi (from the official MSI)
     engine/hugin/share      Hugin data (Celeste sky model)
     engine/ffmpeg/bin       ffmpeg.exe (stable "essentials" build)
-    engine/onnxruntime      onnxruntime.dll (DirectML build) + DirectML.dll
     engine/LICENSES         licences of everything above
 
 .EXAMPLE
@@ -15,8 +14,6 @@
 param(
   [string]$HuginVersion = "2025.0.1",
   [string]$FfmpegVersion = "",   # empty = latest stable release
-  [string]$OnnxRuntimeVersion = "1.24.4",
-  [string]$DirectMLVersion = "1.15.4",
   [switch]$Force
 )
 
@@ -33,7 +30,7 @@ if ((Test-Path $engine) -and -not $Force) {
   exit 0
 }
 if (Test-Path $engine) { Remove-Item -Recurse -Force $engine }
-New-Item -ItemType Directory -Force -Path "$engine\hugin\bin", "$engine\hugin\share\hugin", "$engine\ffmpeg\bin", "$engine\onnxruntime", "$engine\LICENSES" | Out-Null
+New-Item -ItemType Directory -Force -Path "$engine\hugin\bin", "$engine\hugin\share\hugin", "$engine\ffmpeg\bin", "$engine\LICENSES" | Out-Null
 
 function Get-File([string[]]$Urls, [string]$Name, [scriptblock]$Valid = { $true }) {
   $dst = Join-Path $cache $Name
@@ -140,38 +137,6 @@ Copy-Item $ffexe.FullName "$engine\ffmpeg\bin\"
 $ffl = Get-ChildItem -Path $ffDir -Recurse -Include LICENSE, LICENSE.txt | Select-Object -First 1
 if ($ffl) { Copy-Item $ffl.FullName "$engine\LICENSES\ffmpeg-LICENSE.txt" }
 Set-Content -Path "$engine\LICENSES\ffmpeg-SOURCE.txt" -Value "FFmpeg $($rel.tag_name) (GPL-3.0 'essentials' build by Gyan Doshi). Source: https://github.com/FFmpeg/FFmpeg , build: https://www.gyan.dev/ffmpeg/builds/ , https://github.com/GyanD/codexffmpeg"
-
-# ---------------------------------------------------------------------------
-# ONNX Runtime (DirectML) + DirectML, from NuGet
-function Expand-Nupkg([string]$Id, [string]$Version) {
-  $lower = $Id.ToLower()
-  $pkg = Get-File @("https://api.nuget.org/v3-flatcontainer/$lower/$Version/$lower.$Version.nupkg") "$lower.$Version.zip" $isZip
-  $dir = Join-Path $cache "$lower.$Version"
-  if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
-  Add-Type -AssemblyName System.IO.Compression.FileSystem
-  [System.IO.Compression.ZipFile]::ExtractToDirectory([string]$pkg, $dir)
-  return $dir
-}
-
-# Finds `$File` in an extracted package under a folder matching `$Where` (e.g. win-x64).
-function Find-InPackage([string]$Dir, [string]$File, [string]$Where) {
-  $hit = Get-ChildItem -Path $Dir -Recurse -Filter $File | Where-Object { $_.FullName -match $Where } | Select-Object -First 1
-  if (-not $hit) {
-    Write-Host "Contenu de $Dir :"
-    Get-ChildItem -Path $Dir -Recurse -File | Select-Object -First 60 | ForEach-Object { Write-Host "  $($_.FullName)" }
-    throw "$File ($Where) introuvable dans $Dir"
-  }
-  return $hit.FullName
-}
-
-$ort = Expand-Nupkg "Microsoft.ML.OnnxRuntime.DirectML" $OnnxRuntimeVersion
-Copy-Item (Find-InPackage $ort "onnxruntime.dll" "win-x64") "$engine\onnxruntime\"
-Get-ChildItem -Path $ort -Include LICENSE*, ThirdPartyNotices* -Recurse | Select-Object -First 2 | ForEach-Object { Copy-Item $_.FullName "$engine\LICENSES\onnxruntime-$($_.Name).txt" }
-$dml = Expand-Nupkg "Microsoft.AI.DirectML" $DirectMLVersion
-Copy-Item (Find-InPackage $dml "DirectML.dll" "x64-win") "$engine\onnxruntime\"
-Get-ChildItem -Path $dml -Include LICENSE*, ThirdPartyNotices* -Recurse | Select-Object -First 2 | ForEach-Object { Copy-Item $_.FullName "$engine\LICENSES\directml-$($_.Name).txt" }
-
-Set-Content -Path "$engine\LICENSES\lama.txt" -Value "Edge completion model: LaMa (Resolution-robust Large Mask Inpainting), Apache-2.0, https://github.com/advimman/lama — ONNX export by Carve: https://huggingface.co/Carve/LaMa-ONNX (downloaded on first use)."
 
 # ---------------------------------------------------------------------------
 # smoke test: every tool must start

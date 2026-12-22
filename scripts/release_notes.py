@@ -14,10 +14,11 @@ ROOT = Path(__file__).resolve().parent.parent
 REPO = "https://github.com/Minher0/PanoCraft"
 INSTALL = """## Installation
 
-Windows 10 ou 11 (64 bits) : téléchargez `PanoCraft_*_x64-setup.exe` ci-dessous. Aucun droit administrateur n'est requis.
+PanoCraft est déjà installé ? À partir de la version 0.5.0, il propose lui-même la mise à jour.
 
-- L'installateur n'est pas signé : si Windows SmartScreen s'affiche, choisissez « Informations complémentaires », puis « Exécuter quand même ».
-- Le modèle IA de remplissage (environ 200 Mo) est téléchargé à la première utilisation.
+**Windows 10 ou 11 (64 bits)** : téléchargez `PanoCraft_*_x64-setup.exe` ci-dessous. Aucun droit administrateur n'est requis. L'installateur n'est pas signé : si Windows SmartScreen s'affiche, choisissez « Informations complémentaires », puis « Exécuter quand même ».
+
+**Android 10 ou plus récent (64 bits)** : téléchargez `PanoCraft_*_android.apk` sur le téléphone, ouvrez-le et autorisez l'installation.
 """
 
 

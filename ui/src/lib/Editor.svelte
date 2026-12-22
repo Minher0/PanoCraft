@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { api, fileUrl, inTauri, phoneApi, pickSave, type AppStatus, type FillMode, type NRect, type Preview, type Projection, type View } from "./api";
+  import { api, fileUrl, inTauri, phoneApi, pickSave, type FillMode, type NRect, type Preview, type Projection, type View } from "./api";
   import CropOverlay from "./CropOverlay.svelte";
   import ExportPanel from "./ExportPanel.svelte";
   import Icon from "./Icon.svelte";
@@ -11,7 +11,7 @@
   import Sheet from "./Sheet.svelte";
   import { fileName, type CropPreset, type Doc, type Edit } from "./doc.svelte";
 
-  let { doc, status, onStatus }: { doc: Doc; status: AppStatus | null; onStatus: (s: AppStatus) => void } = $props();
+  let { doc }: { doc: Doc } = $props();
 
   // --- panorama state --------------------------------------------------------
   // (this component only exists while the document has an assembled panorama)
@@ -310,22 +310,15 @@
       if (!fillActive) return;
       // the frame changed during another computation: once it is over
       if (busy) return refreshFill();
-      const needsDownload = edit.fillMode === "ai" && !status?.ai_model;
-      const r = await doc.run(needsDownload ? "Téléchargement du modèle IA…" : "Remplissage des zones vides…", () => api.previewFill(doc.id, $state.snapshot(edit.crop), edit.fillMode), { modal: needsDownload });
-      if (r) {
-        // not if the frame or the view changed meanwhile
-        if (mine === fillAsked) doc.fillPreview = r;
-        if (needsDownload && status) onStatus({ ...status, ai_model: true });
-      }
+      const r = await doc.run("Remplissage des zones vides…", () => api.previewFill(doc.id, $state.snapshot(edit.crop)), { modal: false });
+      // not if the frame or the view changed meanwhile
+      if (r && mine === fillAsked) doc.fillPreview = r;
     }, 350);
   }
   $effect(() => () => clearTimeout(fillTimer));
   // the framed picture is shown filled (also in a project just opened)
   $effect(() => {
     if (framed) untrack(() => { if (!doc.fillPreview) refreshFill(); });
-  });
-  $effect(() => {
-    if (status && !status.ai_runtime && untrack(() => edit.fillMode) === "ai") edit.fillMode = "fast";
   });
 
   // --- export ------------------------------------------------------------------
@@ -345,7 +338,7 @@
     if (!path) return;
     doc.exporting = false;
     doc.lastExport = null;
-    const fill: FillMode = fillActive ? edit.fillMode : "none";
+    const fill: FillMode = fillActive ? "fast" : "none";
     const crop = $state.snapshot(edit.crop);
     const r = await doc.run("Rendu en pleine résolution…", () => api.export(doc.id, { path, format, jpeg_quality: quality, scale, crop, fill }), { plan: fill === "none" ? "export" : "exportFill" });
     if (r) {
@@ -354,7 +347,6 @@
       } catch (e) {
         doc.error = String(e);
       }
-      if (fill === "ai" && status && !status.ai_model) onStatus({ ...status, ai_model: true });
     }
   }
 
@@ -376,10 +368,6 @@
     { id: "auto" as const, label: "Sans vide", title: "Le plus grand cadre sans zone vide" },
     ...(inner ? [{ id: "filled" as const, label: "Trous remplis", title: "Un cadre plus grand : seuls les trous au milieu de l'image sont remplis" }] : []),
     { id: "bounds" as const, label: "Tout le contenu", title: "Toute l'image, bords et trous remplis" },
-  ]);
-  const FILLS = $derived([
-    { id: "ai" as const, label: "IA", disabled: !status?.ai_runtime, title: status?.ai_runtime ? "Reconstruction réaliste" : "Indisponible sur cette installation" },
-    { id: "fast" as const, label: "Rapide", title: "Interpolation lisse, instantanée" },
   ]);
   const tilt = (by: number) => applyView({ ...edit.view, roll: edit.view.roll + by });
   const angle = $derived(`${edit.view.roll > 0 ? "+" : edit.view.roll < 0 ? "−" : ""}${Math.abs(Math.round(edit.view.roll))}°`);
@@ -428,9 +416,6 @@
               <input type="checkbox" bind:checked={edit.fillOn} onchange={changed} />
               Remplir le vide
             </label>
-            {#if edit.fillOn}
-              <Segmented label="Méthode de remplissage" options={FILLS} value={edit.fillMode === "none" ? null : edit.fillMode} onpick={(id) => { edit.fillMode = id; changed(); }} />
-            {/if}
           </div>
         {/if}
       {/if}
@@ -455,10 +440,8 @@
             {inner && edit.cropPreset === "auto" ? "un trou au milieu de l'image réduit ce cadre, « Trous remplis » le garde entier" : "aucune zone vide"}
           {:else if !edit.fillOn}
             {percent(holeShare).toLowerCase()} % du cadre est vide
-          {:else if edit.fillMode === "ai" && !status?.ai_model}
-            le modèle IA (200 Mo) sera téléchargé une seule fois
           {:else}
-            {percent(holeShare).toLowerCase()} % du cadre est inventé{doc.fillPreview ? ` · ${doc.fillPreview.device}` : ""}
+            {percent(holeShare).toLowerCase()} % du cadre est rempli
           {/if}
         </span>
       {/if}

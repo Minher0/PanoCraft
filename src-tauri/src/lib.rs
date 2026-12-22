@@ -7,15 +7,14 @@
 
 #[cfg(target_os = "android")]
 mod android;
+mod update;
 
 use panocore::align::PanoInfo;
 use panocore::crop::NRect;
 use panocore::engine::{Engine, ToolStatus};
 use panocore::file;
-use panocore::fill::Inpainter;
 use panocore::job::{is_cancelled, JobCtx, ProgressEvent};
-use panocore::lama::{self, Lama};
-use panocore::project::{self, ExportOptions, ExportResult, FillMode, Preview, Project, Source, StitchSettings, View};
+use panocore::project::{self, ExportOptions, ExportResult, Preview, Project, Source, StitchSettings, View};
 use panocore::pto::Pto;
 use panocore::video::{self, VideoInfo};
 use rayon::prelude::*;
@@ -50,7 +49,6 @@ impl Work {
 struct AppState {
     engine: Engine,
     docs: Mutex<HashMap<u32, Arc<Doc>>>,
-    lama: Mutex<Option<Lama>>,
     /// Held by the jobs that keep the whole computer busy: assembling and
     /// exporting several panoramas at once would only fill the memory.
     heavy: Mutex<()>,
@@ -175,8 +173,8 @@ struct AppStatus {
     version: &'static str,
     tools: Vec<ToolStatus>,
     engine_ready: bool,
-    ai_runtime: bool,
-    ai_model: bool,
+    /// Newer versions can be looked for from here.
+    updates: bool,
 }
 
 #[tauri::command]
@@ -186,8 +184,7 @@ fn app_status(state: State<'_, Shared>) -> AppStatus {
         version: env!("CARGO_PKG_VERSION"),
         engine_ready: tools.iter().all(|t| t.found),
         tools,
-        ai_runtime: state.engine.onnxruntime.as_ref().map_or(false, |p| p.is_file()),
-        ai_model: lama::model_available(),
+        updates: panocore::update::SUFFIX.is_some(),
     }
 }
 
@@ -336,37 +333,18 @@ async fn set_view(app: AppHandle, state: State<'_, Shared>, doc: u32, view: View
     .await
 }
 
-fn ensure_lama<'a>(st: &'a AppState, slot: &'a mut Option<Lama>, ctx: &JobCtx) -> anyhow::Result<&'a mut Lama> {
-    if slot.is_none() {
-        let ort = st.engine.onnxruntime.clone().ok_or_else(|| anyhow::anyhow!("ONNX Runtime absent de l'installation"))?;
-        let model = lama::download_model(ctx)?;
-        ctx.report("model", "Mise en route de l'IA…", 0.0);
-        *slot = Some(Lama::load(&ort, &model)?);
-    }
-    Ok(slot.as_mut().unwrap())
-}
-
 #[derive(Serialize)]
 struct FillPreview {
     path: String,
     crop: NRect,
-    device: String,
 }
 
 #[tauri::command]
-async fn preview_fill(app: AppHandle, state: State<'_, Shared>, doc: u32, crop: NRect, mode: FillMode) -> CmdResult<FillPreview> {
-    job(app, state.inner(), doc, false, move |st, work, ctx| {
+async fn preview_fill(app: AppHandle, state: State<'_, Shared>, doc: u32, crop: NRect) -> CmdResult<FillPreview> {
+    job(app, state.inner(), doc, false, move |_, work, ctx| {
         let preview = work.preview.clone().ok_or_else(|| anyhow::anyhow!("aucun aperçu"))?;
-        let project = work.project()?;
-        let (path, device) = if mode == FillMode::Ai {
-            let mut slot = wait_for(&st.lama, BUSY, ctx)?;
-            let l = ensure_lama(st, &mut slot, &ctx.sub(0.0, 0.3))?;
-            let path = project.preview_fill(&preview, crop, Some(l as &mut dyn Inpainter), &ctx.sub(0.3, 1.0))?;
-            (path, l.device.clone())
-        } else {
-            (project.preview_fill(&preview, crop, None, ctx)?, "rapide".into())
-        };
-        Ok(FillPreview { path: text(&path), crop, device })
+        let path = work.project()?.preview_fill(&preview, crop, ctx)?;
+        Ok(FillPreview { path: text(&path), crop })
     })
     .await
 }
@@ -379,16 +357,7 @@ async fn full_size(app: AppHandle, state: State<'_, Shared>, doc: u32) -> CmdRes
 
 #[tauri::command]
 async fn export(app: AppHandle, state: State<'_, Shared>, doc: u32, options: ExportOptions) -> CmdResult<ExportResult> {
-    job(app, state.inner(), doc, true, move |st, work, ctx| {
-        let project = work.project()?;
-        if options.fill != FillMode::Ai {
-            return project.export(&st.engine, &options, None, ctx);
-        }
-        let mut slot = wait_for(&st.lama, BUSY, ctx)?;
-        let l = ensure_lama(st, &mut slot, &ctx.sub(0.0, 0.03))?;
-        project.export(&st.engine, &options, Some(l as &mut dyn Inpainter), &ctx.sub(0.03, 1.0))
-    })
-    .await
+    job(app, state.inner(), doc, true, move |st, work, ctx| work.project()?.export(&st.engine, &options, ctx)).await
 }
 
 /// Saves the document as a PanoCraft project. `ui`: what the interface wants
@@ -566,11 +535,13 @@ pub fn run() {
         #[cfg(target_os = "android")]
         android::prepare(app.handle())?;
         project::cleanup_old_projects(3);
+        project::forget_model();
         // previews live in the working folder, which may be outside the default asset scope
         let _ = app.asset_protocol_scope().allow_directory(project::work_root(), true);
         let given = files_of(std::env::args(), &std::env::current_dir().unwrap_or_default());
-        let state: Shared = Arc::new(AppState { engine: Engine::discover(), docs: Default::default(), lama: Mutex::new(None), heavy: Mutex::new(()), given: Mutex::new(given) });
+        let state: Shared = Arc::new(AppState { engine: Engine::discover(), docs: Default::default(), heavy: Mutex::new(()), given: Mutex::new(given) });
         app.manage(state);
+        app.manage(update::Updates::default());
         // the window is dark until the page is there: not on a light desktop
         #[cfg(desktop)]
         if let Some(w) = app.get_webview_window("main") {
@@ -609,6 +580,9 @@ pub fn run() {
         close_doc,
         save_hugin_project,
         cancel,
+        update::check_update,
+        update::download_update,
+        update::install_update,
         #[cfg(target_os = "android")]
         android::pick_files,
         #[cfg(target_os = "android")]

@@ -1,7 +1,8 @@
 name: android
 
-# Trial: the engine on Android. Its programs are built once with the NDK, for
-# phones (arm64) and for the emulator (x86_64). Then:
+# PanoCraft for Android; build.yml calls it to publish both systems together.
+# The programs of the engine are built once with the NDK, for phones (arm64)
+# and for the emulator (x86_64). Then:
 # - the phone's programs run on a real 64-bit ARM machine (they are static:
 #   they need no Android around them), on the same files as the Windows tests;
 # - the application runs in an emulated Android.
@@ -9,6 +10,11 @@ on:
   push:
     branches: ["claude/android-**"]
   workflow_dispatch:
+  workflow_call:
+    outputs:
+      signed:
+        description: The application is signed with the key of PanoCraft (secret ANDROID_KEY)
+        value: ${{ jobs.app.outputs.signed }}
 
 concurrency:
   group: android-${{ github.ref }}
@@ -26,7 +32,7 @@ jobs:
         id: engine
         with:
           path: engine.tar
-          key: android-engine-${{ matrix.abi }}-${{ hashFiles('android/*.sh', 'android/engine/**') }}
+          key: android-engine-${{ matrix.abi }}-${{ hashFiles('android/build*.sh', 'android/fetch-sources.sh', 'android/engine/**') }}
       - if: steps.engine.outputs.cache-hit != 'true'
         run: sudo apt-get update && sudo apt-get install -y ninja-build perl nasm
       - if: steps.engine.outputs.cache-hit != 'true'
@@ -81,6 +87,8 @@ jobs:
   app:
     needs: engine
     runs-on: ubuntu-24.04
+    outputs:
+      signed: ${{ steps.sign.outputs.signed }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -121,11 +129,14 @@ jobs:
           ABI=x86_64 android/jni.sh
           ui/node_modules/.bin/tauri android build --ci --debug --apk --target x86_64
           cp $O/debug/*.apk panocraft-emulator.apk
+          # the same, said to be newer: what the first one updates to
+          ui/node_modules/.bin/tauri android build --ci --debug --apk --target x86_64 --config '{"version":"9.0.0"}'
+          cp $O/debug/*.apk panocraft-newer.apk
       - name: In an emulated Android
         timeout-minutes: 35
         env:
-          AI: 1
           HEIC: heic
+          NEWER: panocraft-newer.apk
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
@@ -149,6 +160,9 @@ jobs:
           name: android-app-test
           path: out/
       - name: Build, for phones
+        id: sign
+        env:
+          ANDROID_KEY: ${{ secrets.ANDROID_KEY }}
         if: always() && steps.emulator.outcome == 'success'
         run: |
           export WORK=$PWD/android-work NDK_HOME=$ANDROID_NDK_LATEST_HOME
@@ -156,14 +170,27 @@ jobs:
           rm -rf "$L"
           ABI=arm64-v8a android/jni.sh
           ui/node_modules/.bin/tauri android build --ci --apk --target aarch64
-          # signed for a trial only: the key is made here and forgotten
-          keytool -genkeypair -keystore essai.keystore -storepass panocraft -alias essai -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=PanoCraft essai"
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           "$BT/zipalign" -f -p 4 $O/release/*.apk aligned.apk
-          "$BT/apksigner" sign --ks essai.keystore --ks-pass pass:panocraft --out PanoCraft-android.apk aligned.apk
+          apk=PanoCraft_$(jq -r .version src-tauri/tauri.conf.json)_android.apk
+          if [ -n "$ANDROID_KEY" ]; then
+            # one line: password, colon, key store in base 64
+            ks=$RUNNER_TEMP/key.p12; trap 'rm -f "$ks"' EXIT
+            printf %s "${ANDROID_KEY#*:}" | tr -d ' \r\n' | base64 -d > "$ks"
+            export PASSWORD=$(printf %s "${ANDROID_KEY%%:*}" | tr -d ' \r\n'); echo "::add-mask::$PASSWORD"
+            "$BT/apksigner" sign --ks "$ks" --ks-key-alias panocraft --ks-pass env:PASSWORD --out "$apk" aligned.apk
+            # phones refuse an update signed with another key
+            "$BT/apksigner" verify --print-certs "$apk" | grep -q "SHA-256 digest: $(cat android/signature.sha256)" || { echo "::error::ANDROID_KEY n'est pas la clé de PanoCraft"; exit 1; }
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::pas de secret ANDROID_KEY : APK signé avec une clé jetable"
+            keytool -genkeypair -keystore essai.keystore -storepass panocraft -alias essai -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=PanoCraft essai"
+            "$BT/apksigner" sign --ks essai.keystore --ks-pass pass:panocraft --out "$apk" aligned.apk
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
           ls -la ./*.apk
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: panocraft-android-apk
-          path: PanoCraft-android.apk
+          path: PanoCraft_*_android.apk

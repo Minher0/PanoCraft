@@ -14,7 +14,7 @@ use std::time::Instant;
 
 const USAGE: &str = "Usage:
   panocraft-cli stitch <photos…|video> -o <sortie.jpg|png|tif> [options]
-  panocraft-cli check [--ai]
+  panocraft-cli check
   panocraft-cli analyze <vidéo> [--hfov 65] [--frames 0,120,…]
                         mouvement de la caméra et images retenues (diagnostic)
 
@@ -22,7 +22,7 @@ Options de stitch :
   --projection auto|rectilinear|cylindrical|spherical|panini|mercator|fisheye|little_planet
   --rotate Y,P,R        rotation en degrés (lacet, tangage, roulis)
   --crop auto|all       auto = plus grand rectangle sans vide (défaut), all = tout le contenu
-  --fill none|fast|ai   complétion des zones vides (défaut : none)
+  --fill none|fast      complétion des zones vides (défaut : none)
   --scale 0.5           taille de sortie (1 = 100 %)
   --quality 92          qualité JPEG
   --lens rectilinear|fisheye   --hfov 65   (vidéo : mesuré si absent)
@@ -48,13 +48,6 @@ fn run() -> Result<()> {
         Some("check") => {
             for s in engine.status() {
                 println!("{:14} {}", s.name, if s.found { "ok" } else { "MANQUANT" });
-            }
-            #[cfg(feature = "ai")]
-            if args.iter().any(|a| a == "--ai") {
-                let ort = engine.onnxruntime.as_ref().ok_or_else(|| anyhow!("ONNX Runtime introuvable"))?;
-                let mut l = panocore::lama::Lama::load(ort, &panocore::lama::download_model(&JobCtx::silent())?)?;
-                l.try_out()?;
-                println!("{:14} ok ({})", "IA", l.device);
             }
             Ok(())
         }
@@ -167,24 +160,6 @@ fn stitch(engine: &Engine, args: &[String]) -> Result<()> {
             *l = (e.label.clone(), pct);
         }
     });
-
-    #[cfg(feature = "ai")]
-    let mut lama = if fill == FillMode::Ai {
-        let ort = engine.onnxruntime.clone().ok_or_else(|| anyhow!("ONNX Runtime introuvable (définissez ORT_DYLIB_PATH)"))?;
-        let model = panocore::lama::download_model(&ctx)?;
-        let l = anyhow::Context::context(panocore::lama::Lama::load(&ort, &model), "chargement de LaMa")?;
-        eprintln!("LaMa sur {}", l.device);
-        Some(l)
-    } else {
-        None
-    };
-    #[cfg(feature = "ai")]
-    let inp: Option<&mut dyn panocore::fill::Inpainter> = lama.as_mut().map(|l| l as &mut dyn panocore::fill::Inpainter);
-    #[cfg(not(feature = "ai"))]
-    let inp: Option<&mut dyn panocore::fill::Inpainter> = None;
-    if fill == FillMode::Ai && inp.is_none() {
-        bail!("complétion IA indisponible dans cette version");
-    }
 
     let mut project;
     let info = if inputs.len() == 1 && panocore::file::is_project(&inputs[0]) {

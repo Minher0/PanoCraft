@@ -206,6 +206,26 @@ class PhonePlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
+  /** Android's own screen takes over: it asks, installs, and closes this application. */
+  @Command
+  fun install(invoke: Invoke) {
+    val file = File(invoke.parseArgs(PublishArgs::class.java).path)
+    try {
+      val packages = activity.packageManager
+      val next = packages.getPackageArchiveInfo(file.path, PackageManager.GET_SIGNING_CERTIFICATES)
+      if (next == null || next.packageName != activity.packageName) return invoke.reject("Ce fichier n'est pas une mise à jour de PanoCraft.")
+      val ours = packages.getPackageInfo(activity.packageName, PackageManager.GET_SIGNING_CERTIFICATES).signingInfo?.apkContentsSigners?.toSet()
+      val theirs = next.signingInfo?.apkContentsSigners?.toSet()
+      // (Android would only say « application non installée »)
+      if (theirs != null && ours != theirs) return invoke.reject("Cette version est signée avec une autre clé : désinstallez d'abord PanoCraft, puis installez-la depuis GitHub.")
+      val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
+      activity.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+      invoke.resolve(JSObject())
+    } catch (e: Exception) {
+      invoke.reject("Installation impossible : ${e.message}")
+    }
+  }
+
   @Command
   fun leave(invoke: Invoke) {
     activity.runOnUiThread { activity.moveTaskToBack(true) }

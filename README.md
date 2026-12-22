@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-**Assemblage de panoramas photo et vidéo pour Windows : une alternative moderne et gratuite à Microsoft ICE.**
+**Assemblage de panoramas photo et vidéo pour Windows et Android : une alternative moderne et gratuite à Microsoft ICE.**
 Le moteur d'assemblage est [Hugin](https://hugin.sourceforge.io/), piloté automatiquement.
 
 - **Glisser-déposer → panorama.** Photos (JPEG, PNG, TIFF) ou **une vidéo** (MP4, MOV…).
@@ -14,7 +14,7 @@ Le moteur d'assemblage est [Hugin](https://hugin.sourceforge.io/), piloté autom
 - **360° et sphères.** Détection automatique du tour complet, fusion sans raccord gauche/droite, export équirectangulaire avec métadonnées *Photo Sphere* (GPano) reconnues par Google Photos et Facebook.
 - **Projections simples :** Auto, Plane, Cylindrique, Sphérique, Panini, Mercator, Petite planète. Il suffit de glisser l'image pour la réorienter.
 - **Recadrage automatique** (plus grand rectangle sans vide) ou cadre libre.
-- **Remplir les zones vides :** bords et trous au milieu de l'image, par IA (**LaMa**, sur carte graphique via DirectML, sinon sur processeur) ou en mode rapide. Les trous isolés sont refaits à leur vraie résolution ; les zénith et nadir des sphères sont traités à part.
+- **Remplir les zones vides :** les bords et les trous au milieu de l'image prolongent en douceur ce qui les entoure, instantanément.
 - **Onglets.** Plusieurs panoramas ouverts à la fois ; on peut en préparer un pendant qu'un autre s'assemble.
 - **Projets `.panocraft`.** Tout est dans un seul fichier : images, assemblage, réglages. Il s'ouvre d'un double-clic, sans rien recalculer.
 - **Progression détaillée :** étapes, nombre d'images traitées, temps écoulé et restant.
@@ -69,11 +69,11 @@ crates/panocore/  Cœur Rust, testable sans interface ─┘
    blend.rs      fusion rapide de l'aperçu (verdandi en secours)
    project.rs    orchestration : sources → alignement → vue → aperçu → export
    crop.rs       recadrage automatique
-   fill.rs       complétion (push-pull, tuiles LaMa, raccord 360°, pôles)
-   lama.rs       ONNX Runtime (DirectML / CPU), téléchargement du modèle
+   fill.rs       remplissage des zones vides (push-pull, raccord 360°)
+   update.rs     recherche et téléchargement des mises à jour
    export.rs     JPEG + XMP GPano, PNG, TIFF
 crates/panocraft-cli/  la même chaîne en ligne de commande
-engine/        (généré) Hugin, enblend, ffmpeg, ONNX Runtime pour Windows
+engine/        (généré) Hugin, enblend, ffmpeg pour Windows
 branding/      logo : brief, exploration, kit final (branding/kit, guide d'usage)
 ```
 
@@ -84,7 +84,7 @@ Les outils Hugin sont appelés comme programmes séparés. Ils travaillent dans 
 Prérequis Windows : Rust (stable), Node 22, PowerShell 7.
 
 ```powershell
-pwsh scripts/fetch-engine.ps1          # télécharge Hugin, ffmpeg (stable), ONNX Runtime DirectML → engine/
+pwsh scripts/fetch-engine.ps1          # télécharge Hugin, ffmpeg (stable) → engine/
 cd ui; npm ci; cd ..
 ./ui/node_modules/.bin/tauri dev       # lancer en développement
 ./ui/node_modules/.bin/tauri build     # installateur → target/release/bundle/nsis/
@@ -100,8 +100,6 @@ cargo run --release -p panocraft-cli -- stitch testdata/video/loop360.mp4 -o bou
 cargo run --release -p panocraft-cli -- stitch testdata/sphere/*.jpg -o sphere.jpg --crop all
 ```
 
-Pour la complétion IA hors installateur, définissez `ORT_DYLIB_PATH` vers `onnxruntime.dll` ou `libonnxruntime.so`.
-
 ## Publier une version
 
 Écrivez d'abord ce qui change dans [`CHANGELOG.md`](CHANGELOG.md), sous « Non publié », puis :
@@ -111,14 +109,28 @@ python3 scripts/bump-version.py patch   # ou minor, major, ou un numéro : 0.2.0
 git commit -am "Version 0.1.2" && git push origin main
 ```
 
-La CI fait le reste. Elle teste, construit l'installateur, puis crée le tag `v<version>` et la release GitHub, avec l'installateur et la section du changelog. Sans changelog pour cette version, elle échoue et ne publie rien. Un push sur `main` sans changement de version ne publie rien.
+La CI fait le reste. Elle teste, construit l'installateur Windows et l'application Android, puis crée le tag `v<version>` et la release GitHub, avec les deux fichiers et la section du changelog. Les applications installées proposent alors la mise à jour. Sans changelog pour cette version, elle échoue et ne publie rien. Un push sur `main` sans changement de version ne publie rien.
+
+L'application Android est signée avec la clé du secret GitHub `ANDROID_KEY` (une ligne : `mot de passe:keystore PKCS12 en base 64`, alias `panocraft`). Son empreinte publique est dans [`android/signature.sha256`](android/signature.sha256). Android refuse une mise à jour signée avec une autre clé : gardez-en une copie. Sans ce secret, rien n'est publié.
+
+## Android
+
+Le code est le même que sur Windows (`crates/panocore`, `ui/`, `src-tauri/`) ; seules changent l'enveloppe de l'interface (`ui/src/Phone.svelte`) et la partie système (`src-tauri/src/android.rs`, `src-tauri/gen/android`). Les scripts de `android/` compilent Hugin, enblend et ffmpeg avec le NDK, à partir des mêmes versions des sources.
+
+```sh
+WORK=~/android-build android/build.sh && WORK=~/android-build android/jni.sh
+./ui/node_modules/.bin/tauri android build --apk --target aarch64
+```
+
+## Vie privée
+
+Vos images ne quittent jamais l'appareil. PanoCraft ne contacte Internet qu'au démarrage, pour demander à GitHub s'il existe une version plus récente, et pour la télécharger si vous l'acceptez.
 
 ## Limites connues
 
 - **Parallaxe :** des sujets proches, photographiés en déplaçant l'appareil, laissent des fantômes. C'est inhérent à l'assemblage par rotation.
 - **Vidéo :** la qualité dépend de la source. Le *rolling shutter*, le flou de bougé et la compression réduisent la netteté. Les vidéos HDR (HLG/Dolby Vision) sont converties sans mappage de tons, donc avec des couleurs ternes.
-- **Formats :** le HEIC/HEIF des iPhone n'est pas encore lu (exportez en JPEG). Le RAW non plus.
-- **Complétion IA :** elle *invente* un contenu plausible. C'est excellent pour le ciel, le sol ou les textures, moins pour de grandes structures. Sans GPU DirectX 12, elle tourne sur le CPU : comptez quelques dizaines de secondes à quelques minutes.
+- **Formats :** sur Windows, le HEIC/HEIF n'est pas encore lu (exportez en JPEG). Sur Android, il l'est. Le RAW n'est lu nulle part.
 - **Ciel sans nuage :** sans orientation enregistrée par l'appareil, les images qui ne montrent que du ciel bleu sont laissées de côté. Le haut du panorama reste alors vide ; le remplissage peut le compléter.
 - **Objectif inconnu :** en photo, sans données EXIF ni choix d'objectif, le champ de vision est supposé, puis optimisé par Hugin. En vidéo, il est mesuré d'après le mouvement. Si la caméra bouge trop peu pour le mesurer, PanoCraft suppose 65°, puis Hugin l'optimise.
 
@@ -131,5 +143,3 @@ PanoCraft est distribué sous **GPL-3.0-or-later** (voir `LICENSE`). Composants 
 | Hugin, enblend/enfuse | GPL-2.0-or-later |
 | mimalloc (Android) | MIT |
 | FFmpeg (build stable « essentials » de Gyan) | GPL-3.0 |
-| ONNX Runtime, DirectML | MIT, licence DirectML de Microsoft |
-| Modèle LaMa (téléchargé au premier usage) | Apache-2.0 |

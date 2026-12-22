@@ -1,10 +1,9 @@
 {
   "bundle": {
+    "windows": { "nsis": { "installerHooks": "windows/hooks.nsh" } },
     "resources": {
       "../engine/hugin/": "engine/hugin/",
       "../engine/ffmpeg/": "engine/ffmpeg/",
-      "../engine/onnxruntime/onnxruntime.dll": "onnxruntime.dll",
-      "../engine/onnxruntime/DirectML.dll": "DirectML.dll",
       "../engine/LICENSES/": "LICENSES/",
       "../LICENSE": "LICENSE.txt"
     }

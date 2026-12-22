@@ -10,6 +10,7 @@
   import SaveDialog from "./lib/SaveDialog.svelte";
   import Tabs from "./lib/Tabs.svelte";
   import { drop as slide, fade } from "./lib/motion";
+  import { updates } from "./lib/updates.svelte";
 
   let status = $state<AppStatus | null>(null);
   const first = new Doc();
@@ -66,6 +67,8 @@
   async function finish(save: boolean) {
     const { docs: list, quitting } = asking!;
     asking = null;
+    const replace = replacing;
+    replacing = false;
     for (const d of list) {
       active = d;
       await d.stop();
@@ -73,11 +76,32 @@
       if (save && d.dirty && !(await saveDoc(d))) return;
       if (!quitting) drop(d);
     }
-    if (quitting && inTauri) {
-      const { getCurrentWindow } = await import("@tauri-apps/api/window");
-      await getCurrentWindow().destroy();
-    }
+    replacing = replace;
+    if (quitting) await leave();
   }
+
+  /** The newer version, to install on the way out. */
+  let replacing = false;
+  async function leave() {
+    if (!inTauri) return;
+    if (replacing) {
+      replacing = false;
+      try {
+        await api.installUpdate();
+      } catch (e) {
+        // nothing was installed: PanoCraft stays open
+        return void (updates.error = String(e));
+      }
+    }
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    await getCurrentWindow().destroy();
+  }
+  updates.finish = async () => {
+    replacing = true;
+    const list = docs.filter(unsaved);
+    if (list.length) asking = { docs: list, quitting: true };
+    else await leave();
+  };
 
   // --- files -------------------------------------------------------------------
   /** Projects each in their tab, photos and videos together in one. */
@@ -151,7 +175,10 @@
     let stop: (() => void)[] = [];
     // automation hook (end-to-end tests drive the real app through WebDriver)
     (window as unknown as { __panocraftOpen: typeof open }).__panocraftOpen = open;
-    api.status().then((s) => (status = s));
+    api.status().then((s) => {
+      status = s;
+      if (s.updates) updates.check(false);
+    });
     onProgress((e) => docs.find((d) => d.id === e.doc)?.hear(e)).then((u) => stop.push(u));
     onOpenFiles((paths) => paths.length && open(paths)).then((u) => stop.push(u));
     api.givenFiles().then((paths) => {
@@ -177,6 +204,7 @@
             const list = docs.filter(unsaved);
             if (!list.length) return;
             ev.preventDefault();
+            replacing = false;
             asking = { docs: list, quitting: true };
           })
           .then((u) => stop.push(u)),
@@ -221,7 +249,7 @@
       {/if}
       {#if d.edit && d.preview && d.outcome}
         {#key d.outcome}
-          <div class="layer" class:off={d.screen !== "editor"} inert={d.screen !== "editor"}><Editor doc={d} {status} onStatus={(s) => (status = s)} /></div>
+          <div class="layer" class:off={d.screen !== "editor"} inert={d.screen !== "editor"}><Editor doc={d} /></div>
         {/key}
       {/if}
       {#if d.busy?.modal}
@@ -245,7 +273,7 @@
 {/if}
 
 {#if asking}
-  <SaveDialog docs={asking.docs} quitting={asking.quitting} onSave={() => finish(true)} onDiscard={() => finish(false)} onCancel={() => (asking = null)} />
+  <SaveDialog docs={asking.docs} quitting={asking.quitting} onSave={() => finish(true)} onDiscard={() => finish(false)} onCancel={() => { asking = null; replacing = false; }} />
 {/if}
 
 <style>

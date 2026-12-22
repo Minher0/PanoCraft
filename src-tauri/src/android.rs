@@ -41,6 +41,12 @@ pub fn prepare(app: &AppHandle) -> anyhow::Result<()> {
     std::env::set_var("HOME", &data);
     std::env::set_var("TMPDIR", &cache);
     std::env::set_var("PANOCRAFT_WORK", cache.join("work"));
+    // (tests: another place to ask for updates)
+    if cfg!(debug_assertions) {
+        if let Ok(at) = std::fs::read_to_string(data.join("updates.txt")) {
+            std::env::set_var("PANOCRAFT_UPDATES", at.trim());
+        }
+    }
     // the sky model comes with the libraries: assets are not files
     let hugin = data.join("hugin");
     std::fs::create_dir_all(&hugin)?;
@@ -185,6 +191,11 @@ pub fn delete_project(app: AppHandle, path: String) -> CmdResult<()> {
         let _ = std::fs::remove_file(t);
     }
     std::fs::remove_file(p).map_err(|e| e.to_string())
+}
+
+/// Opens Android's own screen to replace this application by `file`.
+pub async fn install(file: PathBuf) -> CmdResult<()> {
+    call_async::<serde_json::Value>("install", serde_json::json!({ "path": file })).await.map(|_| ())
 }
 
 /// Notification of the job under way: Android lets it go on with the screen

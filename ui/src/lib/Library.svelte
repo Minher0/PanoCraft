@@ -3,6 +3,8 @@
   import { fileUrl, phoneApi, type AppStatus, type SavedProject } from "./api";
   import Icon from "./Icon.svelte";
   import Sheet from "./Sheet.svelte";
+  import UpdateCard from "./UpdateCard.svelte";
+  import Version from "./Version.svelte";
 
   let { projects, status, picking, onopen, onnew, onchange }: { projects: SavedProject[] | null; status: AppStatus | null; picking: boolean; onopen: (p: SavedProject) => void; onnew: () => void; onchange: () => void } = $props();
 
@@ -27,6 +29,7 @@
   {#if missing.length}
     <p class="broken" role="alert">Moteur incomplet : {missing.join(", ")}. Réinstallez PanoCraft.</p>
   {/if}
+  <div class="news"><UpdateCard /></div>
   {#if projects?.length}
     <ul>
       {#each projects as p (p.path)}
@@ -47,6 +50,7 @@
       <p class="quiet">Tournez sur vous-même en prenant des photos, ou en filmant lentement. PanoCraft assemble le tout, jusqu'à la sphère 360°.</p>
     </div>
   {/if}
+  <p class="which-one quiet"><Version {status} /></p>
 </section>
 
 <div class="foot"><button class="btn primary large new" onclick={onnew} disabled={picking}>{#if picking}Lecture des fichiers…{:else}<Icon name="plus" size={20} />Nouveau panorama{/if}</button></div>
@@ -149,6 +153,18 @@
     max-width: 340px;
     margin: 0 auto;
     text-wrap: pretty;
+  }
+  .news :global(.update) {
+    margin-bottom: 22px;
+  }
+  .which-one {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 0 6px;
+    margin-top: 28px;
+    font-size: 13px;
   }
   .broken {
     margin-bottom: var(--s-4);

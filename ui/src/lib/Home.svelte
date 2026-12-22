@@ -1,5 +1,7 @@
 <script lang="ts">
   import { inTauri, type AppStatus } from "./api";
+  import UpdateCard from "./UpdateCard.svelte";
+  import Version from "./Version.svelte";
 
   let { status, onOpen, onOpenProject }: { status: AppStatus | null; onOpen: (paths: string[]) => void; onOpenProject: () => void } = $props();
 
@@ -37,6 +39,7 @@
   </div>
 
   <footer>
+    <div class="news"><UpdateCard /></div>
     <dl>
       <div>
         <dt>Avec des photos</dt>
@@ -53,7 +56,7 @@
     </dl>
     <p class="sign quiet">
       <svg viewBox="20 22 216 208" aria-hidden="true"><path d="M40 72 H62.67 A16 16 0 0 1 78.67 88 V110 A16 16 0 0 1 62.67 126 H40 A16 16 0 0 1 24 110 V88 A16 16 0 0 1 40 72 Z M40 154 H62.67 A16 16 0 0 1 78.67 170 V182 A16 16 0 0 1 62.67 198 H40 A16 16 0 0 1 24 182 V170 A16 16 0 0 1 40 154 Z M116.67 26 H139.33 A16 16 0 0 1 155.33 42 V110 A16 16 0 0 1 139.33 126 H116.67 A16 16 0 0 1 100.67 110 V42 A16 16 0 0 1 116.67 26 Z M116.67 154 H139.33 A16 16 0 0 1 155.33 170 V210 A16 16 0 0 1 139.33 226 H116.67 A16 16 0 0 1 100.67 210 V170 A16 16 0 0 1 116.67 154 Z M193.33 52 H216 A16 16 0 0 1 232 68 V110 A16 16 0 0 1 216 126 H193.33 A16 16 0 0 1 177.33 110 V68 A16 16 0 0 1 193.33 52 Z M193.33 154 H216 A16 16 0 0 1 232 170 V170 A16 16 0 0 1 216 186 H193.33 A16 16 0 0 1 177.33 170 V170 A16 16 0 0 1 193.33 154 Z" /></svg>
-      <span>PanoCraft{status ? ` ${status.version}` : ""} · moteur Hugin</span>
+      <Version {status} />
     </p>
   </footer>
 </section>
@@ -104,6 +107,13 @@
     gap: var(--s-5);
     width: min(960px, 100%);
     margin: 0 auto;
+  }
+  .news {
+    justify-self: center;
+    width: min(520px, 100%);
+  }
+  .news:empty {
+    display: none;
   }
   dl {
     display: grid;

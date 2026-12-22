@@ -9,10 +9,6 @@ license.workspace = true
 name = "panocraft-cli"
 path = "src/main.rs"
 
-[features]
-default = ["ai"]
-ai = ["panocore/ai"]
-
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true

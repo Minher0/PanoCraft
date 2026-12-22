@@ -10,12 +10,12 @@ export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in
 
 export type LensType = "rectilinear" | "fisheye";
 export type Projection = "auto" | "rectilinear" | "cylindrical" | "spherical" | "panini" | "mercator" | "fisheye" | "little_planet";
-export type FillMode = "none" | "fast" | "ai";
+export type FillMode = "none" | "fast";
 export type Format = "jpeg" | "png" | "tiff";
 
 export interface NRect { x: number; y: number; w: number; h: number }
 export interface ToolStatus { name: string; found: boolean }
-export interface AppStatus { version: string; tools: ToolStatus[]; engine_ready: boolean; ai_runtime: boolean; ai_model: boolean }
+export interface AppStatus { version: string; tools: ToolStatus[]; engine_ready: boolean; /** newer versions can be looked for from here */ updates: boolean }
 export interface VideoInfo { duration: number; width: number; height: number; fps: number; rotation: number; codec: string }
 export interface SourceSummary { kind: "photos" | "video"; files: string[]; thumbs: string[]; video: VideoInfo | null; missing: boolean }
 export interface TimeRange { start: number | null; end: number | null }
@@ -33,10 +33,12 @@ export interface Preview {
 export interface StitchOutcome { info: PanoInfo; preview: Preview; images: number; view: View }
 export interface OpenedProject { summary: SourceSummary; outcome: StitchOutcome | null; ui: { choices?: SourceChoices; edit?: Edit | null } | null }
 export interface View { projection: Projection; yaw: number; pitch: number; roll: number }
-export interface FillPreview { path: string; crop: NRect; device: string }
+export interface FillPreview { path: string; crop: NRect }
 export interface ExportOptions { path: string; format: Format; jpeg_quality: number; scale: number; crop: NRect; fill: FillMode }
 export interface ExportResult { path: string; width: number; height: number; filled_pixels: number }
 export interface SavedProject { path: string; name: string; modified: number; size: number; thumb: string | null }
+/** A newer version; `notes` in Markdown. */
+export interface Update { version: string; notes: string; size: number }
 export interface ProgressEvent { doc: number; stage: string; label: string; detail: string; progress: number; next: number; share: number }
 
 /** URL usable in <img>/<video> for a local file. */
@@ -50,6 +52,14 @@ export function onProgress(cb: (e: ProgressEvent) => void): Promise<() => void> 
     return Promise.resolve(() => (mockProgress = null));
   }
   return listen<ProgressEvent>("progress", (e) => cb(e.payload));
+}
+
+export function onUpdateProgress(cb: (share: number) => void): Promise<() => void> {
+  if (!inTauri) {
+    mockUpdate = cb;
+    return Promise.resolve(() => (mockUpdate = null));
+  }
+  return listen<number>("update-progress", (e) => cb(e.payload));
 }
 
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -77,7 +87,7 @@ export const api = {
   openSources: (doc: number, paths: string[]) => invoke<SourceSummary>("open_sources", { doc, paths }),
   stitch: (doc: number, settings: StitchSettings) => invoke<StitchOutcome>("stitch", { doc, settings }),
   setView: (doc: number, view: View) => invoke<Preview>("set_view", { doc, view }),
-  previewFill: (doc: number, crop: NRect, mode: FillMode) => invoke<FillPreview>("preview_fill", { doc, crop, mode }),
+  previewFill: (doc: number, crop: NRect) => invoke<FillPreview>("preview_fill", { doc, crop }),
   fullSize: (doc: number) => invoke<[number, number]>("full_size", { doc }),
   export: (doc: number, options: ExportOptions) => invoke<ExportResult>("export", { doc, options }),
   saveProject: (doc: number, path: string, ui: unknown) => invoke<string>("save_project", { doc, path, ui }),
@@ -85,6 +95,9 @@ export const api = {
   closeDoc: (doc: number) => invoke<void>("close_doc", { doc }),
   saveHuginProject: (doc: number, path: string) => invoke<void>("save_hugin_project", { doc, path }),
   cancel: (doc: number) => invoke<void>("cancel", { doc }),
+  checkUpdate: () => invoke<Update | null>("check_update"),
+  downloadUpdate: () => invoke<void>("download_update"),
+  installUpdate: () => invoke<void>("install_update"),
 };
 
 /** Only on a phone (src-tauri/src/android.rs). */
@@ -103,6 +116,7 @@ export const phoneApi = {
 // Browser mock (development only)
 
 let mockProgress: ((e: ProgressEvent) => void) | null = null;
+let mockUpdate: ((share: number) => void) | null = null;
 const cancelled = new Set<number>();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -147,7 +161,7 @@ async function mock(cmd: string, args?: Record<string, unknown>): Promise<unknow
   const slow = Number(new URLSearchParams(location.search).get("slow") ?? 1);
   switch (cmd) {
     case "app_status":
-      return { version: "dev", tools: [], engine_ready: true, ai_runtime: true, ai_model: false } satisfies AppStatus;
+      return { version: "dev", tools: [], engine_ready: true, updates: true } satisfies AppStatus;
     case "given_files":
       return [];
     case "open_sources":
@@ -166,8 +180,8 @@ async function mock(cmd: string, args?: Record<string, unknown>): Promise<unknow
       await fakeJob(doc, [["preview", "Calcul de l'aperçu…", "images"]], 350 * slow);
       return mockPreview();
     case "preview_fill":
-      await fakeJob(doc, [["fill", "Remplissage des trous (IA)…", "trous"]], 900);
-      return { path: "/demo/fill.png", crop: args!.crop as NRect, device: "carte graphique" } satisfies FillPreview;
+      await fakeJob(doc, [["fill", "Remplissage des zones vides…", "zones"]], 200);
+      return { path: "/demo/fill.png", crop: args!.crop as NRect } satisfies FillPreview;
     case "full_size":
       return [5749, 993];
     case "export":
@@ -175,6 +189,17 @@ async function mock(cmd: string, args?: Record<string, unknown>): Promise<unknow
       return { path: (args!.options as ExportOptions).path, width: 5749, height: 981, filled_pixels: 1000 } satisfies ExportResult;
     case "cancel":
       cancelled.add(doc);
+      return;
+    case "check_update":
+      await sleep(400);
+      return new URLSearchParams(location.search).has("maj")
+        ? ({ version: "0.5.0", size: 52.4e6, notes: "PanoCraft arrive sur Android.\n\n### Nouveautés\n\n- **Mise à jour depuis l'application**, sur Windows et sur Android.\n- **Photos HEIC** sur Android.\n\n### Retiré\n\n- **Le remplissage par IA.**" } satisfies Update)
+        : null;
+    case "download_update":
+      for (let i = 0; i <= 40; i++) {
+        mockUpdate?.(i / 40);
+        await sleep(50 * slow);
+      }
       return;
     case "pick_files":
       return ["C:/Users/moi/Vidéos/plage.mp4"];

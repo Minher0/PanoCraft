@@ -17,13 +17,11 @@ use std::time::Duration;
 /// engine/
 ///   hugin/bin/{cpfind,nona,enblend,...}.exe   + hugin/share/hugin/data/celeste.model
 ///   ffmpeg/bin/ffmpeg.exe
-///   onnxruntime/onnxruntime.dll, DirectML.dll
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct Engine {
     pub hugin_bin: Option<PathBuf>,
     pub ffmpeg_bin: Option<PathBuf>,
-    pub onnxruntime: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -58,22 +56,16 @@ impl Engine {
         }
         #[cfg(target_os = "android")]
         if let Some(libs) = library_dir() {
-            return Engine { onnxruntime: Some(libs.join("libonnxruntime.so")).filter(|p| p.is_file()), ffmpeg_bin: Some(libs.clone()), hugin_bin: Some(libs) };
+            return Engine { ffmpeg_bin: Some(libs.clone()), hugin_bin: Some(libs) };
         }
-        // development setup: tools on PATH, ONNX Runtime given explicitly
-        Engine { onnxruntime: std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from), ..Engine::default() }
+        // development setup: tools on PATH
+        Engine::default()
     }
 
     pub fn from_dir(dir: &Path) -> Engine {
-        let ort_name = if cfg!(windows) { "onnxruntime.dll" } else if cfg!(target_os = "macos") { "libonnxruntime.dylib" } else { "libonnxruntime.so" };
-        // installed app: next to the executable (so DirectML.dll is found by the
-        // standard DLL search); development: engine/onnxruntime
-        let candidates = [dir.parent().map(|p| p.join(ort_name)), Some(dir.join("onnxruntime").join(ort_name))];
-        let ort = candidates.into_iter().flatten().find(|p| p.is_file());
         Engine {
             hugin_bin: Some(dir.join("hugin").join("bin")),
             ffmpeg_bin: Some(dir.join("ffmpeg").join("bin")).filter(|p| p.is_dir()),
-            onnxruntime: ort.or_else(|| std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from)),
         }
     }
 

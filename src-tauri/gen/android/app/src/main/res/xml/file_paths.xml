@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- what may be lent to another application: exports and projects, nothing else -->
+<!-- what may be lent to another application: exports, projects, and to Android itself an update; nothing else -->
 <paths>
     <cache-path name="export" path="export/" />
+    <cache-path name="update" path="update/" />
     <files-path name="projets" path="projets/" />
 </paths>

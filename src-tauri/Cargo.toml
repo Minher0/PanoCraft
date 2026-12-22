@@ -21,7 +21,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
 rayon = "1.10"
-panocore = { path = "../crates/panocore", features = ["ai"] }
+panocore = { path = "../crates/panocore", features = ["update"] }
 
 [target.'cfg(windows)'.dependencies]
 tauri-plugin-single-instance = "2"

@@ -12,6 +12,7 @@
   import Sheet from "./lib/Sheet.svelte";
   import Sources from "./lib/Sources.svelte";
   import { drop as slide } from "./lib/motion";
+  import { updates } from "./lib/updates.svelte";
 
   let status = $state<AppStatus | null>(null);
   let doc = $state.raw<Doc | null>(null);
@@ -88,7 +89,10 @@
     const stop: (() => void)[] = [];
     // automation hook (tests drive the application in an emulator)
     Object.assign(window, { __panocraftOpen: (files: string[]) => start(files[0].endsWith(".panocraft"), files), __panocraftBack: back });
-    api.status().then((s) => (status = s));
+    api.status().then((s) => {
+      status = s;
+      if (s.updates) updates.check(false);
+    });
     refresh();
     onProgress((e) => (doc?.id === e.doc ? doc.hear(e) : undefined)).then((u) => stop.push(u));
     if (inTauri) import("@tauri-apps/api/app").then(({ onBackButtonPress }) => onBackButtonPress(back).then((l) => stop.push(() => l.unregister())));
@@ -111,7 +115,7 @@
     {/if}
     {#if d.edit && d.preview && d.outcome}
       {#key d.outcome}
-        <div class="layer" class:off={d.screen !== "editor"} inert={d.screen !== "editor"}><Editor doc={d} {status} onStatus={(s) => (status = s)} /></div>
+        <div class="layer" class:off={d.screen !== "editor"} inert={d.screen !== "editor"}><Editor doc={d} /></div>
       {/key}
     {/if}
     {#if d.busy?.modal}

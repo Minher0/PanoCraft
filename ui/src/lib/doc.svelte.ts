@@ -1,6 +1,6 @@
 // A document: one tab, one panorama, with everything the screens show about it.
 
-import { api, isCancelled, type ExportResult, type FillMode, type FillPreview, type Format, type LensType, type NRect, type OpenedProject, type Preview, type ProgressEvent, type SourceSummary, type StitchOutcome, type StitchSettings, type View } from "./api";
+import { api, isCancelled, type ExportResult, type FillPreview, type Format, type LensType, type NRect, type OpenedProject, type Preview, type ProgressEvent, type SourceSummary, type StitchOutcome, type StitchSettings, type View } from "./api";
 
 export type Screen = "home" | "sources" | "editor";
 export type CropPreset = "auto" | "filled" | "bounds" | "custom";
@@ -15,7 +15,6 @@ export interface Edit {
   crop: NRect;
   cropPreset: CropPreset;
   fillOn: boolean;
-  fillMode: FillMode;
   format: Format;
   quality: number;
   scale: number;
@@ -181,8 +180,8 @@ export class Doc {
     this.preview = o.preview;
     this.fillPreview = this.lastExport = null;
     // export settings carry over when the same images are assembled again
-    const { format = "jpeg", quality = 92, scale = 1, fillMode = "ai" } = saved ?? this.edit ?? {};
-    this.edit = { tab: "projection", crop: o.preview.autocrop, cropPreset: "auto", fillOn: false, ...saved, view: o.view, format, quality, scale, fillMode };
+    const { format = "jpeg", quality = 92, scale = 1 } = saved ?? this.edit ?? {};
+    this.edit = { tab: "projection", crop: o.preview.autocrop, cropPreset: "auto", fillOn: false, ...saved, view: o.view, format, quality, scale };
     // projects made before 0.4 may have been saved on the former export screen
     if ((this.edit.tab as string) === "export") this.edit.tab = "crop";
     this.exporting = false;

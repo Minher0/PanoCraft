@@ -6,9 +6,25 @@ Les changements à venir s'écrivent sous « Non publié » ; `scripts/bump-vers
 
 ## [Non publié]
 
+PanoCraft arrive sur Android, avec le même moteur que sur Windows, et se met à jour tout seul.
+
+### Nouveautés
+
+- **PanoCraft sur Android** (10 ou plus récent, processeur 64 bits). Les panoramas sont gardés dans une bibliothèque, l'image se zoome à deux doigts et l'export va dans la galerie. Le calcul continue écran éteint, avec une notification.
+- **Mise à jour depuis l'application**, sur Windows et sur Android. PanoCraft signale une nouvelle version sur l'écran d'accueil, montre ce qui change et l'installe si vous le demandez.
+- **Photos HEIC** sur Android.
+
+### Améliorations
+
+- L'installateur Windows est plus léger.
+
 ### Corrections
 
-- **Le remplissage par IA ne laisse plus de noir dans l'aperçu d'un panorama très allongé.**
+- **Au recadrage, le fond ne devient plus noir en thème clair** quand le moteur web du système est ancien.
+
+### Retiré
+
+- **Le remplissage par IA.** Il ajoutait du bruit et demandait de télécharger 200 Mo. Le remplissage rapide, instantané et plus propre, le remplace partout, aussi dans vos anciens projets. Les 200 Mo déjà téléchargés sont effacés.
 
 ## [0.4.1] - 2026-12-22
 

@@ -13,7 +13,7 @@ use crate::align::{self, proj, AlignOptions, LensType, PanoInfo};
 use crate::crop::{self, NRect};
 use crate::engine::Engine;
 use crate::export::{self, Format, GPano};
-use crate::fill::{self, FillOptions, Inpainter};
+use crate::fill;
 use crate::imageops;
 use crate::job::JobCtx;
 use crate::pto::{CropLrtb, Pto};
@@ -167,9 +167,9 @@ pub enum FillMode {
     #[default]
     None,
     /// Smooth interpolation, instantaneous.
+    /// (`ai`: in projects made before 0.5, which could ask a model instead)
+    #[serde(alias = "ai")]
     Fast,
-    /// LaMa inpainting.
-    Ai,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,6 +216,17 @@ pub fn work_root() -> PathBuf {
         .into_iter()
         .find(|p| p.to_string_lossy().is_ascii() && std::fs::create_dir_all(p).is_ok())
         .unwrap_or(preferred)
+}
+
+/// Until 0.4, holes could be filled by a model of 200 MB, fetched on demand:
+/// nothing uses it any more, its room is given back.
+pub fn forget_model() {
+    let Some(dir) = dirs::data_local_dir().map(|d| d.join("PanoCraft").join("models")) else { return };
+    for f in ["lama_fp32.onnx", "lama_fp32.part", "lama_graph.onnx"] {
+        let _ = std::fs::remove_file(dir.join(f));
+    }
+    // (only if empty)
+    let _ = std::fs::remove_dir(dir);
 }
 
 /// Removes working folders older than `days`.
@@ -610,13 +621,11 @@ impl Project {
     }
 
     /// Completes the empty areas of a preview inside `crop`; returns the PNG of the cropped result.
-    pub fn preview_fill(&self, preview: &Preview, crop: NRect, inpainter: Option<&mut dyn Inpainter>, ctx: &JobCtx) -> Result<PathBuf> {
+    pub fn preview_fill(&self, preview: &Preview, crop: NRect, ctx: &JobCtx) -> Result<PathBuf> {
         let img = image::open(&preview.path)?.to_rgba8();
         let r = crop.to_px(img.width(), img.height());
         let mut sub = image::imageops::crop_imm(&img, r.x, r.y, r.w, r.h).to_image();
-        let info = &preview.info;
-        let opts = FillOptions { wrap: info.is360 && crop.is_full_width(), full_sphere: info.full_sphere && crop.is_full_width() && crop.h >= 0.999, work_size: 512 };
-        fill::fill(&mut sub, inpainter, opts, ctx)?;
+        fill::fill(&mut sub, preview.info.is360 && crop.is_full_width(), ctx)?;
         let path = self.dir.join("preview").join(format!("fill_{}.png", self.rev()));
         sub.save(&path)?;
         Ok(path)
@@ -628,7 +637,7 @@ impl Project {
     }
 
     /// Renders at full quality, completes empty areas if asked, writes the file.
-    pub fn export(&self, engine: &Engine, opts: &ExportOptions, inpainter: Option<&mut dyn Inpainter>, ctx: &JobCtx) -> Result<ExportResult> {
+    pub fn export(&self, engine: &Engine, opts: &ExportOptions, ctx: &JobCtx) -> Result<ExportResult> {
         let info = self.info.clone().ok_or_else(|| anyhow!("panorama non assemblé"))?;
         let mut pto = self.current_pto()?;
         let (w, h) = pto.canvas();
@@ -641,11 +650,10 @@ impl Project {
         let full_width = opts.crop.is_full_width();
         let wrap = info.is360 && full_width;
         let has_fill = opts.fill != FillMode::None;
-        // shares of the time (the model takes a while without a graphics card)
+        // shares of the time
         let (w_render, w_fill) = match opts.fill {
             FillMode::None => (0.93, 0.93),
             FillMode::Fast => (0.88, 0.93),
-            FillMode::Ai => (0.65, 0.95),
         };
         let canvas = render::render(
             engine,
@@ -655,14 +663,12 @@ impl Project {
         let mut img = canvas.img;
         let mut filled = 0;
         if has_fill {
-            let fopts = FillOptions { wrap, full_sphere: info.full_sphere && full_width && r.h == ch, work_size: 1024 };
             let fctx = ctx.sub(w_render, w_fill);
-            let inp = if opts.fill == FillMode::Ai { inpainter } else { None };
             img = match img {
                 DynamicImage::ImageRgba16(mut img16) => {
                     let mut rgba8: RgbaImage = DynamicImage::ImageRgba16(img16.clone()).to_rgba8();
                     let holes: Vec<bool> = rgba8.pixels().map(|p| p[3] < 250).collect();
-                    filled = fill::fill(&mut rgba8, inp, fopts, &fctx)?;
+                    filled = fill::fill(&mut rgba8, wrap, &fctx)?;
                     // write the completed pixels back at 16 bits
                     for (i, (p16, p8)) in img16.pixels_mut().zip(rgba8.pixels()).enumerate() {
                         if holes[i] || p16[3] < 65535 {
@@ -676,7 +682,7 @@ impl Project {
                 }
                 other => {
                     let mut rgba8 = other.to_rgba8();
-                    filled = fill::fill(&mut rgba8, inp, fopts, &fctx)?;
+                    filled = fill::fill(&mut rgba8, wrap, &fctx)?;
                     DynamicImage::ImageRgba8(rgba8)
                 }
             };

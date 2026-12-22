@@ -18,9 +18,9 @@ pub mod motion;
 pub mod video;
 pub mod crop;
 pub mod fill;
-#[cfg(feature = "ai")]
-pub mod lama;
 pub mod export;
 pub mod file;
 pub mod project;
 pub mod sphere;
+#[cfg(feature = "update")]
+pub mod update;
