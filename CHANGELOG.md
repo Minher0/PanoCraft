@@ -6,7 +6,9 @@ Les changements à venir s'écrivent sous « Non publié » ; `scripts/bump-vers
 
 ## [Non publié]
 
-PanoCraft arrive sur Android, avec le même moteur que sur Windows, et se met à jour tout seul.
+## [0.5.0] - 2026-12-22
+
+PanoCraft arrive sur Android, avec le même moteur que sur Windows, et propose lui-même ses mises à jour.
 
 ### Nouveautés
 
