@@ -104,6 +104,22 @@ fn resize_mask(m: &[bool], w: usize, h: usize, nw: usize, nh: usize) -> Vec<bool
             }
         }
     }
+    if nw > w || nh > h {
+        // enlarged: the pixels in between too, as far as `Rgbf::resize` mixes
+        // the hole in (left out, they are black lines the model carries on)
+        let near = |t: usize, n: usize, size: usize| {
+            let f = (t as f32 + 0.5) * size as f32 / n as f32 - 0.5;
+            let at = |v: f32| (v.max(0.0) as usize).min(size - 1);
+            (at(f.floor()), at(f.floor() + 1.0))
+        };
+        out.par_chunks_mut(nw).enumerate().for_each(|(y, row)| {
+            let (y0, y1) = near(y, nh, h);
+            for (x, o) in row.iter_mut().enumerate() {
+                let (x0, x1) = near(x, nw, w);
+                *o |= m[y0 * w + x0] || m[y0 * w + x1] || m[y1 * w + x0] || m[y1 * w + x1];
+            }
+        });
+    }
     out
 }
 
@@ -644,6 +660,26 @@ mod tests {
                 assert!((img.get_pixel(x, y)[0] as i32 - 128).abs() <= 1, "{x},{y}");
             }
             assert_eq!(img.get_pixel(1080, 1470)[0], 10);
+        }
+    }
+
+    /// Refuses to be shown a black pixel as part of the picture.
+    struct NoBlack;
+    impl Inpainter for NoBlack {
+        fn inpaint(&mut self, rgb: &[f32], mask: &[f32]) -> Result<Vec<f32>> {
+            for (i, &m) in mask.iter().enumerate() {
+                assert!(m > 0.5 || rgb[i] > 0.3, "pixel {i} noir, donne pour connu");
+            }
+            Ok(rgb.iter().enumerate().map(|(i, &v)| if mask[i % (TILE * TILE)] > 0.5 { 0.5 } else { v }).collect())
+        }
+    }
+
+    #[test]
+    fn a_low_panorama_is_enlarged_without_showing_its_holes() {
+        for h in [200, 451, 511] {
+            let mut img = RgbaImage::from_fn(2200, h, |x, y| if y < h / 6 || (x / 7 + y) % 900 < 20 { Rgba([0, 0, 0, 0]) } else { Rgba([120, 130, 140, 255]) });
+            fill(&mut img, Some(&mut NoBlack), FillOptions { wrap: false, full_sphere: false, work_size: 512 }, &JobCtx::silent()).unwrap();
+            assert!(img.pixels().all(|p| p[3] == 255 && p[0] > 110), "hauteur {h}");
         }
     }
 

@@ -2,7 +2,7 @@
 // a debug build: node scripts/e2e_android.mjs app-debug.apk <photos> <out>
 import { _android as android } from "playwright-core";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const [apk, photos, out] = process.argv.slice(2);
@@ -153,6 +153,22 @@ try {
     console.log(`rempli en ${Math.round((Date.now() - t2) / 1000)} s :`, await page.locator(".facts").innerText());
     await sleep(800);
     shot("12-ia");
+    // the picture itself: what the model invents is never black here
+    const at = sh(`find /data/data/${PKG}/ -name 'fill_*.png' | tail -1`);
+    adb("pull", at, join(out, "rempli.png"));
+    const black = await page.evaluate(async (b64) => {
+      const img = new Image();
+      img.src = `data:image/png;base64,${b64}`;
+      await img.decode();
+      const c = Object.assign(document.createElement("canvas"), { width: img.naturalWidth, height: img.naturalHeight });
+      const g = c.getContext("2d");
+      g.drawImage(img, 0, 0);
+      const d = g.getImageData(0, 0, c.width, c.height).data;
+      let n = 0;
+      for (let i = 0; i < d.length; i += 4) if (d[i] + d[i + 1] + d[i + 2] < 24) n++;
+      return (100 * n) / (c.width * c.height);
+    }, readFileSync(join(out, "rempli.png")).toString("base64"));
+    check(black < 0.05, `pas de noir dans l'image remplie (${black.toFixed(3)} %)`);
   }
   console.log(wrong ? `${wrong} verification(s) ratee(s)` : "TOUT EST BON");
   process.exit(wrong ? 1 : 0);

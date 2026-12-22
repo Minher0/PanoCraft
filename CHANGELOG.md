@@ -6,6 +6,10 @@ Les changements à venir s'écrivent sous « Non publié » ; `scripts/bump-vers
 
 ## [Non publié]
 
+### Corrections
+
+- **Le remplissage par IA ne laisse plus de noir dans l'aperçu d'un panorama très allongé.**
+
 ## [0.4.1] - 2026-12-22
 
 Des exports sans traînée sombre.

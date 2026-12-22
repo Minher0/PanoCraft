@@ -14,7 +14,7 @@ use std::time::Instant;
 
 const USAGE: &str = "Usage:
   panocraft-cli stitch <photos…|video> -o <sortie.jpg|png|tif> [options]
-  panocraft-cli check
+  panocraft-cli check [--ai]
   panocraft-cli analyze <vidéo> [--hfov 65] [--frames 0,120,…]
                         mouvement de la caméra et images retenues (diagnostic)
 
@@ -48,6 +48,13 @@ fn run() -> Result<()> {
         Some("check") => {
             for s in engine.status() {
                 println!("{:14} {}", s.name, if s.found { "ok" } else { "MANQUANT" });
+            }
+            #[cfg(feature = "ai")]
+            if args.iter().any(|a| a == "--ai") {
+                let ort = engine.onnxruntime.as_ref().ok_or_else(|| anyhow!("ONNX Runtime introuvable"))?;
+                let mut l = panocore::lama::Lama::load(ort, &panocore::lama::download_model(&JobCtx::silent())?)?;
+                l.try_out()?;
+                println!("{:14} ok ({})", "IA", l.device);
             }
             Ok(())
         }

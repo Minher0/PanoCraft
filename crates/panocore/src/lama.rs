@@ -153,8 +153,7 @@ impl Lama {
     }
 
     /// Runs the model on a small known picture and checks the answer.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    fn try_out(&mut self) -> Result<()> {
+    pub fn try_out(&mut self) -> Result<()> {
         let hole = |i: usize| (200..300).contains(&(i % TILE)) && (200..300).contains(&(i / TILE));
         let mask: Vec<f32> = (0..TILE * TILE).map(|i| hole(i) as u8 as f32).collect();
         let rgb: Vec<f32> = (0..3 * TILE * TILE).map(|i| if hole(i % (TILE * TILE)) { 0.0 } else { 0.3 + 0.4 * (i % TILE) as f32 / TILE as f32 }).collect();
@@ -162,7 +161,12 @@ impl Lama {
         // the picture itself comes back unchanged, and the hole looks like it
         let good = out.len() == rgb.len() && out.iter().enumerate().all(|(i, v)| if hole(i % (TILE * TILE)) { (0.1..0.9).contains(v) } else { (v - rgb[i]).abs() < 0.02 });
         if !good {
-            bail!("réponse incohérente");
+            let part = |inside: bool| {
+                let v: Vec<f32> = out.iter().enumerate().filter(|(i, _)| hole(i % (TILE * TILE)) == inside).map(|(_, v)| *v).collect();
+                let (lo, hi) = v.iter().fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
+                format!("{lo:.3} à {hi:.3}, moyenne {:.3}", v.iter().sum::<f32>() / v.len().max(1) as f32)
+            };
+            bail!("réponse incohérente du modèle IA (dans le trou : {} ; autour : {})", part(true), part(false));
         }
         Ok(())
     }
