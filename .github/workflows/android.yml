@@ -112,10 +112,13 @@ jobs:
           python3 -m venv py && py/bin/pip -q install numpy pillow
           py/bin/python scripts/make_test_data.py testdata
           export PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$(ls -d $ANDROID_HOME/cmdline-tools/*/bin | tail -1):$PATH
-          yes | sdkmanager --install emulator platform-tools "system-images;android-34;default;x86_64" >/dev/null
+          export ANDROID_AVD_HOME=$HOME/avd; mkdir -p "$ANDROID_AVD_HOME" out
+          (yes || true) | sdkmanager --install emulator platform-tools "system-images;android-34;default;x86_64" >/dev/null
           echo no | avdmanager create avd -n essai -k "system-images;android-34;default;x86_64" -d pixel_6
-          emulator -avd essai -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 6144 -cores 4 -partition-size 8192 >/dev/null 2>&1 &
-          adb wait-for-device; timeout 300 adb shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done'
+          df -h / | tail -1; ls -la /dev/kvm; emulator -accel-check || true
+          nohup emulator -avd essai -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics -gpu swiftshader_indirect -memory 6144 -cores 4 -partition-size 6000 > out/emulator.log 2>&1 &
+          timeout 120 adb wait-for-device || { tail -40 out/emulator.log; exit 1; }
+          timeout 300 adb shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done' || { tail -40 out/emulator.log; exit 1; }
           android/app/try.sh panocraft-essai-x86_64.apk testdata/photos 0 1 out/photos
           mkdir loop && cp testdata/video/loop360.mp4 loop/
           android/app/try.sh panocraft-essai-x86_64.apk loop 1 0 out/video
