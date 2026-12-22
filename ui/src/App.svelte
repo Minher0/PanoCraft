@@ -2,12 +2,14 @@
   import { onMount } from "svelte";
   import { api, inTauri, onOpenFiles, onProgress, pickSave, type AppStatus } from "./lib/api";
   import { Doc, type Screen } from "./lib/doc.svelte";
+  import Icon from "./lib/Icon.svelte";
   import Home from "./lib/Home.svelte";
   import Sources from "./lib/Sources.svelte";
   import Editor from "./lib/Editor.svelte";
   import Busy from "./lib/Busy.svelte";
   import SaveDialog from "./lib/SaveDialog.svelte";
   import Tabs from "./lib/Tabs.svelte";
+  import { drop as slide, fade } from "./lib/motion";
 
   let status = $state<AppStatus | null>(null);
   const first = new Doc();
@@ -17,8 +19,17 @@
   /** Documents about to be closed, waiting for the user's answer. */
   let asking = $state.raw<{ docs: Doc[]; quitting: boolean } | null>(null);
 
-  const STEPS: [Screen, string][] = [["home", "Importer"], ["sources", "Assembler"], ["editor", "Ajuster & exporter"]];
+  // a panorama goes through three screens, reached again with the arrows
+  const SCREENS: Screen[] = ["home", "sources", "editor"];
+  const NAMES = { home: "Choix des fichiers", sources: "Assemblage", editor: "Panorama" };
   const reachable = (d: Doc, s: Screen) => s === "home" || (s === "sources" ? !!d.sources : !!d.outcome);
+  const beside = (d: Doc, by: number) => {
+    const s = SCREENS[SCREENS.indexOf(d.screen) + by];
+    return s && reachable(d, s) && !d.busy?.modal ? s : null;
+  };
+  const previous = $derived(beside(active, -1));
+  const following = $derived(beside(active, 1));
+  const working = $derived(!!active.busy?.modal);
   const isProject = (p: string) => /\.panocraft$/i.test(p);
 
   // --- tabs --------------------------------------------------------------------
@@ -117,6 +128,7 @@
     // reloading the page would lose every tab
     if (e.key === "F5" || (e.ctrlKey && key === "r")) return e.preventDefault();
     if (asking) return;
+    if (e.key === "Escape" && active.exporting) return void (active.exporting = false);
     if (e.key === "Escape" && active.busy?.modal && active.busy.cancellable) return void api.cancel(active.id);
     if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
     const shortcuts: Record<string, () => void> = {
@@ -124,6 +136,7 @@
       n: newTab,
       w: () => closeTab(active),
       o: chooseProject,
+      e: () => { if (active.screen === "editor" && !working) active.exporting = !active.exporting; },
       s: () => void saveDoc(active, e.shiftKey),
       tab: () => (active = docs[(docs.indexOf(active) + (e.shiftKey ? docs.length - 1 : 1)) % docs.length]),
     };
@@ -177,199 +190,171 @@
   });
 </script>
 
-<div class="shell">
-  <header>
-    <div class="top">
-      <div class="brand">
-        <svg class="logo" viewBox="20 22 216 208" aria-hidden="true"><path d="M40 72 H62.67 A16 16 0 0 1 78.67 88 V110 A16 16 0 0 1 62.67 126 H40 A16 16 0 0 1 24 110 V88 A16 16 0 0 1 40 72 Z M40 154 H62.67 A16 16 0 0 1 78.67 170 V182 A16 16 0 0 1 62.67 198 H40 A16 16 0 0 1 24 182 V170 A16 16 0 0 1 40 154 Z M116.67 26 H139.33 A16 16 0 0 1 155.33 42 V110 A16 16 0 0 1 139.33 126 H116.67 A16 16 0 0 1 100.67 110 V42 A16 16 0 0 1 116.67 26 Z M116.67 154 H139.33 A16 16 0 0 1 155.33 170 V210 A16 16 0 0 1 139.33 226 H116.67 A16 16 0 0 1 100.67 210 V170 A16 16 0 0 1 116.67 154 Z M193.33 52 H216 A16 16 0 0 1 232 68 V110 A16 16 0 0 1 216 126 H193.33 A16 16 0 0 1 177.33 110 V68 A16 16 0 0 1 193.33 52 Z M193.33 154 H216 A16 16 0 0 1 232 170 V170 A16 16 0 0 1 216 186 H193.33 A16 16 0 0 1 177.33 170 V170 A16 16 0 0 1 193.33 154 Z"/></svg>
-        <span>PanoCraft</span>
-      </div>
-      <Tabs {docs} {active} onSelect={(d) => (active = d)} onClose={closeTab} onNew={newTab} />
-    </div>
-    <div class="tools">
-      <nav class="steps" aria-label="Étapes">
-        {#each STEPS as [id, name]}
-          <button class="step" class:current={active.screen === id} aria-current={active.screen === id ? "step" : undefined} disabled={!reachable(active, id) || !!active.busy?.modal} onclick={() => (active.screen = id)}>{name}</button>
-        {/each}
-      </nav>
-      <div class="spacer"></div>
-      <button class="btn ghost" onclick={chooseProject} title="Ouvrir un projet PanoCraft (Ctrl+O)">Ouvrir…</button>
-      <button class="btn" onclick={() => saveDoc(active)} disabled={!active.sources || !!active.busy?.modal || (!active.dirty && !!active.path)} title="Enregistrer le projet (Ctrl+S)">Enregistrer</button>
-    </div>
-  </header>
-
-  <main>
-    {#each docs as d (d.id)}
-      <!-- every tab stays in place: coming back to it changes nothing -->
-      <section class="pane" class:off={d !== active} inert={d !== active} aria-label={d.title}>
-        {#if d.screen === "home"}
-          <Home {status} dragOver={dragOver && d === active} onOpen={open} onOpenProject={chooseProject} />
-        {/if}
-        {#if d.sources}
-          <div class="layer" class:off={d.screen !== "sources"}><Sources doc={d} visible={d === active && d.screen === "sources"} /></div>
-        {/if}
-        {#if d.edit && d.preview && d.outcome}
-          {#key d.outcome}
-            <div class="layer" class:off={d.screen !== "editor"}><Editor doc={d} {status} onStatus={(s) => (status = s)} /></div>
-          {/key}
-        {/if}
-        {#if d.error}
-          <div class="error" role="alert">
-            <span>{d.error}</span>
-            <button class="btn ghost" onclick={() => (d.error = null)}>Fermer</button>
-          </div>
-        {/if}
-        {#if d.busy?.modal}
-          <Busy busy={d.busy} onCancel={() => api.cancel(d.id)} />
-        {/if}
-      </section>
-    {/each}
-    {#if dragOver && active.screen !== "home"}
-      <div class="dropping"><span>Déposez pour ouvrir dans un nouvel onglet</span></div>
-    {/if}
-  </main>
-
-  {#if asking}
-    <SaveDialog docs={asking.docs} quitting={asking.quitting} onSave={() => finish(true)} onDiscard={() => finish(false)} onCancel={() => (asking = null)} />
+<header class="toolbar">
+  <div class="group glass">
+    <button class="btn icon plain" disabled={!previous} onclick={() => previous && (active.screen = previous)} title={previous ? `Retour : ${NAMES[previous]}` : "Retour"} aria-label={previous ? `Retour : ${NAMES[previous]}` : "Retour"}><Icon name="back" /></button>
+    <button class="btn icon plain" disabled={!following} onclick={() => following && (active.screen = following)} title={following ? `Suite : ${NAMES[following]}` : "Suite"} aria-label={following ? `Suite : ${NAMES[following]}` : "Suite"}><Icon name="forward" /></button>
+  </div>
+  <Tabs {docs} {active} onSelect={(d) => (active = d)} onClose={closeTab} onNew={newTab} />
+  <span class="spacer"></span>
+  <div class="group glass">
+    <button class="btn icon plain" onclick={chooseProject} title="Ouvrir un projet (Ctrl+O)" aria-label="Ouvrir un projet"><Icon name="folder" /></button>
+    <button class="btn icon plain save" onclick={() => saveDoc(active)} disabled={!active.sources || working || (!active.dirty && !!active.path)} title="Enregistrer le projet (Ctrl+S)" aria-label="Enregistrer le projet"><Icon name="save" /></button>
+  </div>
+  <!-- the one thing to do next, always at the same place -->
+  {#if active.screen === "sources" && active.sources}
+    <button class="btn primary act go" onclick={() => active.stitch()} disabled={working || active.sources.missing}>{active.outcome ? "Assembler à nouveau" : "Assembler"}</button>
+  {:else if active.screen === "editor"}
+    <button class="btn act export" class:primary={!active.exporting} class:open={active.exporting} aria-haspopup="dialog" aria-expanded={active.exporting} onclick={() => (active.exporting = !active.exporting)} disabled={working} title="Exporter le panorama (Ctrl+E)">Exporter</button>
   {/if}
-</div>
+</header>
+
+<main>
+  {#each docs as d (d.id)}
+    <!-- every tab stays in place: coming back to it changes nothing -->
+    <section class="pane" class:off={d !== active} inert={d !== active} aria-label={d.title}>
+      {#if d.screen === "home"}
+        <Home {status} onOpen={open} onOpenProject={chooseProject} />
+      {/if}
+      {#if d.sources}
+        <div class="layer" class:off={d.screen !== "sources"} inert={d.screen !== "sources"}><Sources doc={d} visible={d === active && d.screen === "sources"} /></div>
+      {/if}
+      {#if d.edit && d.preview && d.outcome}
+        {#key d.outcome}
+          <div class="layer" class:off={d.screen !== "editor"} inert={d.screen !== "editor"}><Editor doc={d} {status} onStatus={(s) => (status = s)} /></div>
+        {/key}
+      {/if}
+      {#if d.busy?.modal}
+        <Busy busy={d.busy} onCancel={() => api.cancel(d.id)} />
+      {/if}
+      {#if d.error}
+        <div class="notice" transition:slide>
+          <div class="error" role="alert">
+            <Icon name="warn" />
+            <span>{d.error}</span>
+            <button class="btn icon plain" onclick={() => (d.error = null)} title="Fermer" aria-label="Fermer"><Icon name="close" size={16} /></button>
+          </div>
+        </div>
+      {/if}
+    </section>
+  {/each}
+</main>
+
+{#if dragOver}
+  <div class="dropping" transition:fade><span>{active.screen === "home" ? "Déposez pour ouvrir" : "Déposez pour ouvrir dans un nouvel onglet"}</span></div>
+{/if}
+
+{#if asking}
+  <SaveDialog docs={asking.docs} quitting={asking.quitting} onSave={() => finish(true)} onDiscard={() => finish(false)} onCancel={() => (asking = null)} />
+{/if}
 
 <style>
-  .shell {
-    display: grid;
-    grid-template-rows: auto 1fr;
-    height: 100%;
-  }
-  header {
-    border-bottom: 1px solid var(--outline-variant);
-    background: var(--surface-dim);
-    min-width: 0;
-  }
-  .top,
-  .tools {
-    display: flex;
-    align-items: center;
-    gap: var(--s-4);
-    padding: 0 var(--s-4);
-    min-width: 0;
-  }
-  .top {
-    height: 48px;
-  }
-  .tools {
-    height: 48px;
-    gap: var(--s-2);
-    border-top: 1px solid var(--outline-variant);
-    background: var(--surface-container-low);
-  }
-  .tools .btn {
-    min-height: 34px;
-    padding: 0 var(--s-4);
-    font-size: 13px;
-  }
-  .brand {
-    display: inline-flex;
-    align-items: center;
-    gap: 10px;
-    font-family: var(--font-display);
-    font-size: 16px;
-    font-weight: 700;
-    flex-shrink: 0;
-  }
-  .logo {
-    width: 22px;
-    height: 22px;
-    flex-shrink: 0;
-    fill: var(--brand);
-  }
-  .steps {
-    display: flex;
-    gap: var(--s-1);
-    margin-left: calc(-1 * var(--s-3));
-  }
-  .step {
-    min-height: 34px;
-    padding: 0 12px;
-    border: 0;
-    border-radius: var(--r-pill);
-    background: none;
-    color: var(--on-surface-variant);
-    font-size: 13px;
-    font-weight: 600;
-    cursor: pointer;
-    transition:
-      background-color var(--motion-default-effects),
-      color var(--motion-default-effects),
-      opacity var(--motion-default-effects);
-  }
-  .step:hover {
-    background: var(--state-hover);
-    color: var(--on-surface);
-  }
-  .step:disabled {
-    opacity: 0.45;
-    pointer-events: none;
-  }
-  .step.current {
-    opacity: 1;
-    background: var(--primary-container);
-    color: var(--on-primary-container);
-  }
-  .spacer {
-    flex: 1;
-  }
   main {
-    min-height: 0;
     position: relative;
+    height: 100%;
+    overflow: hidden;
   }
   .pane,
   .layer {
     position: absolute;
     inset: 0;
   }
+  .layer {
+    background: var(--stage);
+    animation: page var(--motion-default-effects) backwards;
+  }
   /* kept laid out (sizes stay known), but neither painted nor reachable */
   .off {
     visibility: hidden;
+    animation: none;
   }
-  .error {
-    position: absolute;
-    left: 50%;
-    bottom: var(--s-5);
-    transform: translateX(-50%);
+  .toolbar {
+    position: fixed;
+    inset: 0 0 auto;
     display: flex;
     align-items: center;
-    gap: var(--s-4);
-    width: max-content;
-    max-width: min(720px, 90vw);
-    max-height: 60%;
-    padding: var(--s-3) var(--s-3) var(--s-3) var(--s-5);
-    border-radius: var(--r-l);
-    background: var(--error-container);
-    color: var(--error);
-    white-space: pre-line;
-    overflow-wrap: anywhere;
-    user-select: text;
-    box-shadow: 0 8px 24px rgb(0 0 0 / 0.4);
-    animation: rise var(--motion-default-spatial) both;
+    gap: var(--s-2);
+    height: var(--bar);
+    padding: 0 var(--s-4);
     z-index: 30;
+    pointer-events: none;
   }
-  .dropping {
+  .toolbar > :global(*) {
+    pointer-events: auto;
+  }
+  .group {
+    display: flex;
+    flex-shrink: 0;
+    height: 40px;
+    padding: 3px;
+    border-radius: var(--r-pill);
+  }
+  .toolbar .spacer {
+    flex: 1;
+    pointer-events: none;
+  }
+  .act {
+    min-height: 40px;
+    padding: 0 20px;
+    box-shadow: var(--float);
+  }
+  .act:disabled {
+    opacity: 1;
+    background: var(--glass-solid);
+    color: var(--text-2);
+  }
+  .act.open {
+    background: var(--glass-solid);
+  }
+  .notice {
     position: absolute;
-    inset: var(--s-3);
+    inset: calc(var(--bar) + 4px) var(--s-4) auto;
     display: grid;
-    place-items: center;
-    border: 2px dashed var(--primary);
-    border-radius: var(--r-xl);
-    background: rgb(36 55 90 / 0.75);
-    font-size: 18px;
-    font-weight: 600;
+    justify-items: center;
     pointer-events: none;
     z-index: 25;
   }
-  @keyframes rise {
-    from {
-      transform: translate(-50%, 24px);
-      opacity: 0;
-    }
+  .error {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--s-3);
+    width: max-content;
+    max-width: min(720px, 100%);
+    max-height: 60vh;
+    overflow: auto;
+    padding: var(--s-3) var(--s-3) var(--s-3) var(--s-4);
+    border-radius: var(--r-panel);
+    background: var(--danger-fill);
+    color: var(--danger);
+    box-shadow: 0 0 0 1px var(--glass-edge), var(--float);
+    white-space: pre-line;
+    overflow-wrap: anywhere;
+    user-select: text;
+    pointer-events: auto;
+  }
+  .error span {
+    padding: 1px 0;
+  }
+  .error .btn {
+    margin: -6px -4px -6px 0;
+    color: inherit;
+  }
+  .dropping {
+    position: fixed;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    background: color-mix(in srgb, var(--stage) 70%, transparent);
+    box-shadow: inset 0 0 0 3px var(--accent);
+    pointer-events: none;
+    z-index: 35;
+  }
+  .dropping span {
+    padding: var(--s-3) var(--s-5);
+    border-radius: var(--r-pill);
+    background: var(--accent);
+    color: var(--on-accent);
+    font-size: 15px;
+    font-weight: 600;
   }
 </style>

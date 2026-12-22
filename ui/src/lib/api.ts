@@ -123,6 +123,10 @@ const mockSources = (missing = false): SourceSummary => ({
   thumbs: [...Array(8).keys()].map((i) => `/demo/v${i}.jpg`),
   video: { duration: 10, width: 1280, height: 720, fps: 30, rotation: 0, codec: "h264" }, missing,
 });
+const mockPhotos = (): SourceSummary => ({
+  kind: "photos", files: [...Array(24).keys()].map((i) => `C:/Users/moi/Images/DSC_${100 + i}.jpg`),
+  thumbs: [...Array(24).keys()].map((i) => `/demo/v${i % 8}.jpg`), video: null, missing: false,
+});
 const mockOutcome = (): StitchOutcome => ({ info: mockInfo, preview: mockPreview(), images: 15, view: { projection: "auto", yaw: 0, pitch: 0, roll: 0 } });
 
 async function mock(cmd: string, args?: Record<string, unknown>): Promise<unknown> {
@@ -135,7 +139,7 @@ async function mock(cmd: string, args?: Record<string, unknown>): Promise<unknow
       return [];
     case "open_sources":
       await fakeJob(doc, [["open", "Lecture de la vidéo…", "vignettes"]], 600);
-      return mockSources();
+      return new URLSearchParams(location.search).has("photos") ? mockPhotos() : mockSources();
     case "open_project":
       await fakeJob(doc, [["open", "Ouverture du projet…", "Mo"]], 600);
       return { summary: mockSources(true), outcome: mockOutcome(), ui: null } satisfies OpenedProject;

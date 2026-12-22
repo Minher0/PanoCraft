@@ -1,15 +1,15 @@
 <script lang="ts">
   import type { NRect } from "./api";
 
-  let { disp, crop = $bindable(), onchange }: { disp: { x: number; y: number; w: number; h: number }; crop: NRect; onchange: () => void } = $props();
+  let { disp, crop = $bindable(), fixed = false, onchange }: { disp: { x: number; y: number; w: number; h: number }; crop: NRect; fixed?: boolean; onchange: () => void } = $props();
 
   type Handle = "move" | "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw";
-  let active: { h: Handle; sx: number; sy: number; start: NRect; id: number } | null = null;
+  let active = $state.raw<{ h: Handle; sx: number; sy: number; start: NRect; id: number } | null>(null);
   const MIN = 0.03;
 
   function down(e: PointerEvent, h: Handle) {
     e.stopPropagation();
-    if (e.button !== 0) return;
+    if (e.button !== 0 || fixed) return;
     active = { h, sx: e.clientX, sy: e.clientY, start: { ...crop }, id: e.pointerId };
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   }
@@ -40,6 +40,8 @@
   }
 
   function key(e: KeyboardEvent) {
+    if (fixed) return;
+    e.stopPropagation();
     const step = e.shiftKey ? 0.02 : 0.005;
     const d: Record<string, [number, number]> = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] };
     const v = d[e.key];
@@ -55,6 +57,8 @@
 
 <div
   class="crop"
+  class:fixed
+  class:active={!!active}
   style:left="{r.x}px"
   style:top="{r.y}px"
   style:width="{r.w}px"
@@ -65,52 +69,95 @@
   onpointercancel={up}
   onkeydown={key}
   role="slider"
-  tabindex="0"
+  tabindex={fixed ? -1 : 0}
   aria-label="Cadre de recadrage (flèches pour déplacer)"
   aria-valuenow={Math.round(crop.w * crop.h * 100)}
 >
   <div class="grid" aria-hidden="true"></div>
+  {#if !fixed}
   {#each handles as h}
     <span class="h {h}" onpointerdown={(e) => down(e, h)} onpointermove={move} onpointerup={up} onpointercancel={up} aria-hidden="true"></span>
   {/each}
+  {/if}
 </div>
 
 <style>
   .crop {
     position: absolute;
-    border: 1.5px solid rgb(255 255 255 / 0.9);
-    box-shadow: 0 0 0 100vmax rgb(8 9 11 / 0.6);
+    outline: 1px solid var(--text);
+    box-shadow: 0 0 0 100vmax color-mix(in srgb, var(--stage) 72%, transparent);
     cursor: move;
     touch-action: none;
+    transition: box-shadow var(--motion-default-effects);
   }
+  /* what is left out shows better while the frame moves */
+  .crop.active {
+    box-shadow: 0 0 0 100vmax color-mix(in srgb, var(--stage) 50%, transparent);
+  }
+  .crop.fixed {
+    outline: none;
+    cursor: default;
+  }
+  .crop:focus-visible {
+    outline: 2px solid var(--accent);
+  }
+  /* thirds, only when they are of use */
   .grid {
     position: absolute;
     inset: 0;
+    opacity: 0;
     background:
-      linear-gradient(to right, transparent calc(33.33% - 0.5px), rgb(255 255 255 / 0.25) 0 calc(33.33% + 0.5px), transparent 0 calc(66.66% - 0.5px), rgb(255 255 255 / 0.25) 0 calc(66.66% + 0.5px), transparent 0),
-      linear-gradient(to bottom, transparent calc(33.33% - 0.5px), rgb(255 255 255 / 0.25) 0 calc(33.33% + 0.5px), transparent 0 calc(66.66% - 0.5px), rgb(255 255 255 / 0.25) 0 calc(66.66% + 0.5px), transparent 0);
+      linear-gradient(to right, transparent calc(33.33% - 0.5px), rgb(255 255 255 / 0.45) 0 calc(33.33% + 0.5px), transparent 0 calc(66.66% - 0.5px), rgb(255 255 255 / 0.45) 0 calc(66.66% + 0.5px), transparent 0),
+      linear-gradient(to bottom, transparent calc(33.33% - 0.5px), rgb(255 255 255 / 0.45) 0 calc(33.33% + 0.5px), transparent 0 calc(66.66% - 0.5px), rgb(255 255 255 / 0.45) 0 calc(66.66% + 0.5px), transparent 0);
     pointer-events: none;
+    transition: opacity var(--motion-default-effects);
   }
+  .active .grid {
+    opacity: 1;
+  }
+  /* corners and bars, drawn outside the picture they frame */
   .h {
     position: absolute;
-    width: 22px;
-    height: 22px;
-    margin: -11px 0 0 -11px;
+    width: 32px;
+    height: 32px;
+    translate: -50% -50%;
     display: grid;
     place-items: center;
   }
   .h::after {
     content: "";
-    width: 12px;
-    height: 12px;
-    border-radius: 50%;
-    background: #fff;
-    box-shadow: 0 1px 4px rgb(0 0 0 / 0.5);
+    box-sizing: border-box;
+    background: var(--text);
+    border-radius: 2px;
+    filter: drop-shadow(0 0 1px var(--stage));
     transition: transform var(--motion-fast-spatial);
   }
   .h:hover::after {
-    transform: scale(1.3);
+    transform: scale(1.15);
   }
+  .n::after,
+  .s::after {
+    width: 28px;
+    height: 4px;
+  }
+  .e::after,
+  .w::after {
+    width: 4px;
+    height: 28px;
+  }
+  .nw::after,
+  .ne::after,
+  .sw::after,
+  .se::after {
+    width: 22px;
+    height: 22px;
+    background: none;
+    border: 0 solid var(--text);
+  }
+  .nw::after { border-width: 4px 0 0 4px; translate: 9px 9px; }
+  .ne::after { border-width: 4px 4px 0 0; translate: -9px 9px; }
+  .sw::after { border-width: 0 0 4px 4px; translate: 9px -9px; }
+  .se::after { border-width: 0 4px 4px 0; translate: -9px -9px; }
   .nw { left: 0; top: 0; cursor: nwse-resize; }
   .n { left: 50%; top: 0; cursor: ns-resize; }
   .ne { left: 100%; top: 0; cursor: nesw-resize; }

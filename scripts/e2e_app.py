@@ -94,7 +94,7 @@ def main(src, out):
         s.wait(f"{TAB} .sources")
         s.wait_idle()
         s.shot(f"{out}/app-2-sources.png")
-        s.click(f"{TAB} .go")
+        s.click(".toolbar .go")
         # the progress card must move on, step by step
         seen = set()
         t0 = time.time()
@@ -129,13 +129,16 @@ def main(src, out):
         s.wait("img.fill", 300)
         time.sleep(1)
         s.shot(f"{out}/app-5-crop-fill.png")
-        s.click("button[role=tab]", "Exporter")
+        s.click(".toolbar .export")
+        s.wait(".panel", 5)
+        time.sleep(0.6)
+        s.shot(f"{out}/app-5b-export.png")
         target = os.path.abspath(f"{out}/app-export.jpg")
         if os.path.exists(target):
             os.remove(target)
         project = os.path.abspath(f"{out}/projet été.panocraft")
         s.js("window.__PANOCRAFT_TEST_SAVE__ = {jpg: arguments[0], panocraft: arguments[1]}", target, project)
-        s.click(".editor .btn.primary.large")
+        s.click(".panel .btn.primary")
         s.wait(".done[role=status]", 900)
         s.shot(f"{out}/app-6-done.png")
         assert os.path.getsize(target) > 10000, "export missing"
@@ -163,7 +166,7 @@ def main(src, out):
         time.sleep(1)
         s.shot(f"{out}/app-8-reopened.png")
         assert s.js("return document.querySelector('.tab .text').innerText") == "projet été"
-        assert s.js("return document.querySelector('.segmented.tabs .on').innerText") == "Exporter"
+        assert s.js("return document.querySelector('.segmented.tabs .on').innerText") == "Recadrage"
         s.click("button[role=tab]", "Projection")
         before = s.js(SHOWN)
         s.click(".segmented button", "Panini")
@@ -172,12 +175,12 @@ def main(src, out):
             assert time.time() - t0 < 60
             time.sleep(0.1)
         s.wait_idle()
-        s.click("button[role=tab]", "Exporter")
+        s.click(".toolbar .export")
         again = os.path.abspath(f"{out}/app-export-2.jpg")
         if os.path.exists(again):
             os.remove(again)
         s.js("window.__PANOCRAFT_TEST_SAVE__ = {jpg: arguments[0]}", again)
-        s.click(".editor .btn.primary.large")
+        s.click(".panel .btn.primary")
         s.wait(".done[role=status]", 900)
         assert os.path.getsize(again) > 10000, "export of the reopened project missing"
         print("OK", project, os.path.getsize(project))

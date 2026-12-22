@@ -1,6 +1,6 @@
 // A document: one tab, one panorama, with everything the screens show about it.
 
-import { api, isCancelled, type ExportResult, type FillMode, type FillPreview, type Format, type NRect, type OpenedProject, type Preview, type ProgressEvent, type SourceSummary, type StitchOutcome, type StitchSettings, type View } from "./api";
+import { api, isCancelled, type ExportResult, type FillMode, type FillPreview, type Format, type LensType, type NRect, type OpenedProject, type Preview, type ProgressEvent, type SourceSummary, type StitchOutcome, type StitchSettings, type View } from "./api";
 
 export type Screen = "home" | "sources" | "editor";
 export type CropPreset = "auto" | "filled" | "bounds" | "custom";
@@ -11,7 +11,7 @@ export interface SourceChoices { preset: string; start: number; end: number; den
 /** Choices of the editor. */
 export interface Edit {
   view: View;
-  tab: "projection" | "crop" | "export";
+  tab: "projection" | "crop";
   crop: NRect;
   cropPreset: CropPreset;
   fillOn: boolean;
@@ -20,6 +20,22 @@ export interface Edit {
   quality: number;
   scale: number;
 }
+
+/** Lenses offered, by kind of source. */
+export interface Lens { id: string; label: string; lens: LensType; hfov: number | null; hint: string }
+const WIDE: Lens = { id: "wide", label: "Ultra grand-angle", lens: "rectilinear", hfov: 100, hint: "Pour l'objectif 0,5× des smartphones." };
+export const LENSES: Record<SourceSummary["kind"], Lens[]> = {
+  photos: [
+    { id: "auto", label: "Automatique", lens: "rectilinear", hfov: null, hint: "D'après les informations que l'appareil a écrites dans les photos." },
+    WIDE,
+    { id: "fisheye", label: "Fisheye", lens: "fisheye", hfov: null, hint: "Pour un objectif fisheye ou une caméra d'action." },
+  ],
+  video: [
+    { id: "auto", label: "Automatique", lens: "rectilinear", hfov: null, hint: "Champ de vision mesuré dans la vidéo : smartphone, drone…" },
+    WIDE,
+    { id: "action", label: "Caméra d'action", lens: "fisheye", hfov: 120, hint: "Pour une GoPro ou une Insta360 en mode large." },
+  ],
+};
 
 export interface Step { id: string; name: string; state: "todo" | "now" | "done"; ms: number }
 
@@ -52,6 +68,8 @@ export type Plan = keyof typeof PLANS;
 export interface RunOptions { modal?: boolean; cancellable?: boolean; plan?: Plan }
 
 export const fileName = (p: string) => p.split(/[\\/]/).pop() ?? p;
+/** 83.4 -> "1:23,4" */
+export const clock = (t: number) => `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, "0")}`.replace(".", ",");
 const stem = (p: string) => fileName(p).replace(/\.[^.]+$/, "");
 
 let lastId = 0;
@@ -72,9 +90,15 @@ export class Doc {
   dirty = $state(false);
   busy = $state<Busy | null>(null);
   error = $state<string | null>(null);
+  /** The export options are open. */
+  exporting = $state(false);
   private idle: Promise<unknown> = Promise.resolve();
 
   baseName = $derived(this.path ? stem(this.path) : this.sources?.files.length ? stem(this.sources.files[0]) : "panorama");
+  lens = $derived.by(() => {
+    const all = LENSES[this.sources?.kind ?? "photos"];
+    return all.find((l) => l.id === this.choices.preset) ?? all[0];
+  });
   title = $derived(this.path ? stem(this.path) : !this.sources ? "Nouveau" : this.sources.kind === "photos" && this.sources.files.length > 1 ? `${this.baseName} (${this.sources.files.length} photos)` : this.baseName);
 
   /** Runs a job of the engine, showing its progress in this tab. Modal jobs cover the tab. */
@@ -134,7 +158,17 @@ export class Doc {
     return true;
   }
 
-  async stitch(settings: StitchSettings) {
+  async stitch() {
+    if (!this.sources) return;
+    const { start, end, dense } = this.choices;
+    const length = this.sources.video?.duration ?? 0;
+    const settings: StitchSettings = {
+      lens: this.lens.lens,
+      hfov: this.lens.hfov,
+      range: { start: start > 0.05 ? start : null, end: length && end < length - 0.05 ? end : null },
+      video_step: dense ? 0.3 : 0.4,
+      max_frames: dense ? 110 : 80,
+    };
     const o = await this.run("Préparation…", () => api.stitch(this.id, settings), { plan: this.sources?.kind === "video" ? "video" : "photos" });
     if (!o) return;
     this.show(o);
@@ -148,6 +182,9 @@ export class Doc {
     // export settings carry over when the same images are assembled again
     const { format = "jpeg", quality = 92, scale = 1, fillMode = "ai" } = saved ?? this.edit ?? {};
     this.edit = { tab: "projection", crop: o.preview.autocrop, cropPreset: "auto", fillOn: false, ...saved, view: o.view, format, quality, scale, fillMode };
+    // projects made before 0.4 may have been saved on the former export screen
+    if ((this.edit.tab as string) === "export") this.edit.tab = "crop";
+    this.exporting = false;
     this.screen = "editor";
   }
 

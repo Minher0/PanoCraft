@@ -1,6 +1,9 @@
 <script lang="ts">
   import type { Busy } from "./doc.svelte";
+  import Icon from "./Icon.svelte";
+  import { fade, pop } from "./motion";
   let { busy, onCancel }: { busy: Busy; onCancel: () => void } = $props();
+
 
   // a clock, so that time visibly passes even when the engine has nothing to say
   let now = $state(performance.now());
@@ -36,18 +39,18 @@
   const silent = $derived(now - busy.heard > 20000);
 </script>
 
-<div class="scrim" role="dialog" aria-modal="true" aria-label="Traitement en cours">
-  <div class="card">
+<div class="scrim" role="dialog" aria-modal="true" aria-label="Traitement en cours" transition:fade>
+  <div class="card" transition:pop>
     <div class="head">
-      <div class="label" aria-live="polite">{stopping ? "Annulation…" : busy.label}</div>
-      <div class="pct">{pct} %</div>
+      <h2 class="label" aria-live="polite">{stopping ? "Annulation…" : busy.label}</h2>
+      <span class="pct num">{pct} %</span>
     </div>
-    <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow={pct}>
-      <div class="fill" style:transform="scaleX({Math.max(0.01, shown)})"></div>
+    <div class="bar" role="progressbar" aria-label={busy.label} aria-valuemin="0" aria-valuemax="100" aria-valuenow={pct}>
+      <div class="full" style:transform="scaleX({Math.max(0.01, shown)})"></div>
       <div class="sheen decorative"></div>
     </div>
-    <div class="line muted">
-      <span>{busy.detail || " "}</span>
+    <div class="line quiet num">
+      <span>{busy.detail || "\u00a0"}</span>
       <span>{left !== null ? `reste ${about(left)} pour cette étape` : ""}</span>
     </div>
 
@@ -55,23 +58,21 @@
       <ol>
         {#each busy.steps as s (s.id)}
           <li class={s.state}>
-            <span class="mark" aria-hidden="true">
-              {#if s.state === "done"}<svg viewBox="0 0 16 16"><path d="M3.5 8.5l3 3 6-7" /></svg>{/if}
-            </span>
+            <span class="mark" aria-hidden="true">{#if s.state === "done"}<Icon name="check" size={16} />{:else}<i></i>{/if}</span>
             <span class="what">{s.name}</span>
-            <span class="time">{s.state === "todo" ? "" : clock(s.ms + (s.state === "now" ? now - busy.heard : 0))}</span>
+            <span class="time num">{s.state === "todo" ? "" : clock(s.ms + (s.state === "now" ? now - busy.heard : 0))}</span>
           </li>
         {/each}
       </ol>
     {/if}
 
     {#if silent}
-      <p class="muted still">Toujours en cours : ce calcul ne donne pas de nouvelles avant d'avoir fini.</p>
+      <p class="quiet still">Toujours en cours : ce calcul ne donne pas de nouvelles avant d'avoir fini.</p>
     {/if}
     <div class="row">
-      <span class="muted">Temps écoulé <span class="num">{clock(now - busy.started)}</span></span>
+      <span class="quiet">Temps écoulé <span class="num">{clock(now - busy.started)}</span></span>
       {#if busy.cancellable}
-        <button class="btn ghost" disabled={stopping} onclick={() => { stopping = true; onCancel(); }}>Annuler</button>
+        <button class="btn" disabled={stopping} onclick={() => { stopping = true; onCancel(); }}>Annuler</button>
       {/if}
     </div>
   </div>
@@ -83,35 +84,28 @@
     inset: 0;
     display: grid;
     place-items: center;
+    padding-top: var(--bar);
     background: var(--scrim);
-    backdrop-filter: blur(6px);
     z-index: 20;
-    animation: fade var(--motion-fast-effects) both;
   }
   .card {
-    width: min(480px, 88vw);
+    width: min(440px, 88vw);
     padding: var(--s-5);
-    border-radius: var(--r-xl);
-    background: var(--surface-container-high);
-    box-shadow: 0 16px 48px rgb(0 0 0 / 0.45);
-    animation: pop var(--motion-fast-spatial) both;
+    border-radius: var(--r-sheet);
+    background: var(--sheet);
+    box-shadow: 0 0 0 1px var(--glass-edge), var(--float);
   }
   .head {
     display: flex;
+    align-items: baseline;
     justify-content: space-between;
     gap: var(--s-4);
     margin-bottom: var(--s-3);
-    font-size: 16px;
+  }
+  h2,
+  .pct {
+    font-size: 15px;
     font-weight: 600;
-  }
-  .label {
-    min-height: 1.45em;
-  }
-  .pct,
-  .time,
-  .num,
-  .line {
-    font-variant-numeric: tabular-nums;
   }
   .pct {
     white-space: nowrap;
@@ -119,13 +113,13 @@
   .bar {
     position: relative;
     height: 6px;
-    border-radius: var(--r-pill);
-    background: var(--surface-container-highest);
+    border-radius: 3px;
+    background: var(--fill-press);
     overflow: hidden;
   }
-  .fill {
+  .full {
     height: 100%;
-    background: var(--primary);
+    background: var(--accent);
     transform-origin: left;
     transition: transform 300ms linear;
   }
@@ -133,7 +127,7 @@
   .sheen {
     position: absolute;
     inset: 0;
-    background: linear-gradient(90deg, transparent 35%, rgb(255 255 255 / 0.35) 50%, transparent 65%);
+    background: linear-gradient(90deg, transparent 35%, rgb(255 255 255 / 0.4) 50%, transparent 65%);
     animation: sheen 2.2s linear infinite;
   }
   @keyframes sheen {
@@ -149,83 +143,67 @@
     justify-content: space-between;
     gap: var(--s-4);
     margin-top: var(--s-2);
-    font-size: 13px;
-    min-height: 1.45em;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .line span:first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   ol {
-    display: grid;
-    gap: var(--s-2);
     margin: var(--s-4) 0 0;
-    padding: var(--s-4) 0 0;
-    border-top: 1px solid var(--outline-variant);
+    padding: 0;
     list-style: none;
   }
   li {
     display: grid;
-    grid-template-columns: 20px 1fr auto;
+    grid-template-columns: 16px 1fr auto;
     align-items: center;
     gap: var(--s-3);
-    color: var(--on-surface-variant);
+    min-height: 28px;
+    color: var(--text-2);
     transition: color var(--motion-default-effects);
   }
   li.now {
-    color: var(--on-surface);
+    color: var(--text);
     font-weight: 600;
-  }
-  li.todo {
-    opacity: 0.6;
   }
   .time {
     font-size: 12px;
     font-weight: 400;
-    color: var(--on-surface-variant);
+    color: var(--text-2);
   }
   .mark {
     display: grid;
     place-items: center;
-    width: 20px;
-    height: 20px;
-    border: 2px solid var(--outline);
+    width: 16px;
+    height: 16px;
+  }
+  .mark i {
+    width: 6px;
+    height: 6px;
     border-radius: 50%;
+    box-shadow: inset 0 0 0 1.5px var(--text-2);
+    transition: transform var(--motion-default-spatial);
   }
-  .now .mark {
-    border-color: var(--primary);
-    background: radial-gradient(circle, var(--primary) 0 3.5px, transparent 4.5px);
-  }
-  .done .mark {
-    border-color: transparent;
-    background: var(--primary-container);
-    color: var(--on-primary-container);
-  }
-  .mark svg {
-    width: 14px;
-    height: 14px;
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 2;
-    stroke-linecap: round;
-    stroke-linejoin: round;
+  .now .mark i {
+    background: var(--accent-text);
+    box-shadow: none;
+    transform: scale(1.5);
   }
   .still {
-    margin: var(--s-4) 0 0;
-    font-size: 13px;
+    margin-top: var(--s-3);
+    font-size: 12px;
   }
   .row {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    margin-top: var(--s-3);
-    min-height: 40px;
+    margin-top: var(--s-4);
+    min-height: 32px;
+    font-size: 12px;
+  }
+  .row .btn {
     font-size: 13px;
-  }
-  @keyframes fade {
-    from {
-      opacity: 0;
-    }
-  }
-  @keyframes pop {
-    from {
-      transform: scale(0.95);
-    }
   }
 </style>

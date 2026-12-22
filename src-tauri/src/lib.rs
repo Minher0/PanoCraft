@@ -508,6 +508,12 @@ pub fn run() {
         let given = files_of(std::env::args(), &std::env::current_dir().unwrap_or_default());
         let state: Shared = Arc::new(AppState { engine: Engine::discover(), docs: Default::default(), lama: Mutex::new(None), heavy: Mutex::new(()), given: Mutex::new(given) });
         app.manage(state);
+        // the window is dark until the page is there: not on a light desktop
+        if let Some(w) = app.get_webview_window("main") {
+            if matches!(w.theme(), Ok(tauri::Theme::Light)) {
+                let _ = w.set_background_color(Some(tauri::window::Color(0xec, 0xec, 0xef, 0xff)));
+            }
+        }
         Ok(())
     })
     .on_window_event(|window, event| {

@@ -18,16 +18,17 @@ Le moteur d'assemblage est [Hugin](https://hugin.sourceforge.io/), piloté autom
 - **Onglets.** Plusieurs panoramas ouverts à la fois ; on peut en préparer un pendant qu'un autre s'assemble.
 - **Projets `.panocraft`.** Tout est dans un seul fichier : images, assemblage, réglages. Il s'ouvre d'un double-clic, sans rien recalculer.
 - **Progression détaillée :** étapes, nombre d'images traitées, temps écoulé et restant.
+- **Clair ou sombre**, selon le réglage de Windows.
 - **Export** JPEG, PNG, TIFF 16 bits, en pleine résolution ou réduit. Bouton « Projet Hugin… » pour les retouches expertes.
 
 ## Utilisation
 
 1. Glissez des photos, une vidéo ou un dossier dans la fenêtre.
-2. Vidéo : choisissez éventuellement le début et la fin. Cliquez **Assembler le panorama**.
+2. Vidéo : au besoin, réglez le début et la fin sur la bande d'images. Cliquez **Assembler**, en haut à droite.
 3. **Projection** : choisissez une projection, glissez l'image pour la recentrer ou la redresser.
-4. **Recadrage** : *Sans vide*, *Trous remplis* (s'il y a des trous au milieu de l'image) ou *Tout le contenu*, avec **Remplir les zones vides**.
-5. **Exporter…**
-6. **Enregistrer** garde le projet pour plus tard. PanoCraft le propose aussi à la fermeture.
+4. **Recadrage** : *Sans vide*, *Trous remplis* (s'il y a des trous au milieu de l'image) ou *Tout le contenu*, avec **Remplir le vide**.
+5. **Exporter**, en haut à droite : format, qualité, taille.
+6. La disquette (**Enregistrer**) garde le projet pour plus tard. PanoCraft le propose aussi à la fermeture.
 
 | Raccourci | Action |
 |---|---|
@@ -35,7 +36,8 @@ Le moteur d'assemblage est [Hugin](https://hugin.sourceforge.io/), piloté autom
 | Ctrl+Tab | onglet suivant |
 | Ctrl+O | ouvrir un projet |
 | Ctrl+S / Ctrl+Maj+S | enregistrer / enregistrer sous |
-| Échap | annuler le calcul en cours |
+| Ctrl+E | exporter |
+| Échap | fermer l'export, annuler le calcul en cours |
 
 Conseils de prise de vue :
 

@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Doc } from "./doc.svelte";
+  import Icon from "./Icon.svelte";
 
   let { docs, active, onSelect, onClose, onNew }: { docs: Doc[]; active: Doc; onSelect: (d: Doc) => void; onClose: (d: Doc) => void; onNew: () => void } = $props();
 
@@ -12,7 +13,7 @@
   }
 </script>
 
-<div class="bar">
+<div class="bar glass">
   <div class="list" role="tablist" aria-label="Panoramas ouverts">
     {#each docs as d, i (d.id)}
       <div class="tab" class:on={d === active}>
@@ -28,48 +29,44 @@
         >
           <span class="text">{d.title}</span>
           {#if d.busy}
-            <span class="pct">{Math.round(d.busy.progress * 100)} %</span>
+            <span class="pct num">{Math.round(d.busy.progress * 100)} %</span>
           {:else if d.error}
-            <span class="alert" title="Une erreur s'est produite">!</span>
+            <span class="alert" title="Une erreur s'est produite"><Icon name="warn" size={14} /></span>
           {:else if d.dirty}
             <span class="dot" title="Modifications non enregistrées"></span>
           {/if}
         </button>
-        <button class="close" onclick={() => onClose(d)} title="Fermer l'onglet (Ctrl+W)" aria-label="Fermer {d.title}">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
-        </button>
-        {#if d.busy}<span class="run" style:transform="scaleX({Math.max(0.03, d.busy.progress)})"></span>{/if}
+        <button class="close" onclick={() => onClose(d)} title="Fermer l'onglet (Ctrl+W)" aria-label="Fermer {d.title}"><Icon name="close" size={14} /></button>
+        {#if d.busy}<span class="run"><i style:transform="scaleX({Math.max(0.03, d.busy.progress)})"></i></span>{/if}
       </div>
     {/each}
   </div>
-  <button class="new" onclick={onNew} title="Nouvel onglet (Ctrl+T)" aria-label="Nouvel onglet">
-    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" /></svg>
-  </button>
+  <button class="new" onclick={onNew} title="Nouvel onglet (Ctrl+T)" aria-label="Nouvel onglet"><Icon name="plus" /></button>
 </div>
 
 <style>
   .bar {
     display: flex;
     align-items: center;
-    gap: var(--s-1);
     min-width: 0;
-    flex: 1;
+    height: 40px;
+    padding: 3px;
+    border-radius: var(--r-pill);
   }
   .list {
     display: flex;
-    gap: var(--s-1);
+    gap: 2px;
     min-width: 0;
   }
   .tab {
     position: relative;
     display: flex;
     align-items: center;
-    width: 190px;
-    min-width: 76px;
-    height: 36px;
-    border-radius: var(--r-s);
-    color: var(--on-surface-variant);
-    overflow: hidden;
+    width: 200px;
+    min-width: 64px;
+    height: 32px;
+    border-radius: var(--r-pill);
+    color: var(--text-2);
     transition:
       background-color var(--motion-default-effects),
       color var(--motion-default-effects);
@@ -81,27 +78,25 @@
     }
   }
   .tab:hover {
-    background: var(--state-hover);
+    background: var(--fill);
   }
   .tab.on {
-    background: var(--surface-container-high);
-    color: var(--on-surface);
+    background: var(--fill-hover);
+    color: var(--text);
   }
   .name {
     display: flex;
     align-items: center;
-    gap: var(--s-2);
+    gap: 6px;
     flex: 1;
     min-width: 0;
     height: 100%;
-    padding: 0 0 0 var(--s-3);
+    padding: 0 0 0 14px;
     border: 0;
-    border-radius: var(--r-s);
+    border-radius: var(--r-pill);
     background: none;
-    font-size: 13px;
     font-weight: 600;
     text-align: left;
-    cursor: pointer;
   }
   .text {
     flex: 1;
@@ -111,37 +106,34 @@
   }
   .pct {
     font-size: 11px;
-    font-variant-numeric: tabular-nums;
-    color: var(--primary);
   }
   .dot {
     flex-shrink: 0;
-    width: 7px;
-    height: 7px;
+    width: 6px;
+    height: 6px;
     border-radius: 50%;
-    background: var(--brand);
+    background: currentColor;
   }
   .alert {
-    color: var(--error);
-    font-weight: 700;
+    color: var(--danger);
   }
   .close,
   .new {
     display: grid;
     place-items: center;
     flex-shrink: 0;
-    width: 28px;
-    height: 28px;
-    margin: 0 4px;
+    width: 24px;
+    height: 24px;
+    margin: 0 5px 0 4px;
     padding: 0;
     border: 0;
     border-radius: 50%;
     background: none;
     color: inherit;
-    cursor: pointer;
     transition:
       background-color var(--motion-default-effects),
-      opacity var(--motion-default-effects);
+      opacity var(--motion-default-effects),
+      transform var(--motion-fast-spatial);
   }
   .close {
     opacity: 0;
@@ -152,37 +144,32 @@
     opacity: 1;
   }
   .new {
-    width: 36px;
-    height: 36px;
-    margin: 0;
-    color: var(--on-surface-variant);
+    width: 32px;
+    height: 32px;
+    margin: 0 0 0 2px;
   }
   .close:hover,
   .new:hover {
-    background: var(--state-press);
-    color: var(--on-surface);
+    background: var(--fill-hover);
+    color: var(--text);
   }
-  svg {
-    width: 14px;
-    height: 14px;
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 1.6;
-    stroke-linecap: round;
-  }
-  .new svg {
-    width: 16px;
-    height: 16px;
+  .close:active,
+  .new:active {
+    transform: scale(0.94);
   }
   .run {
     position: absolute;
-    left: 0;
-    right: 0;
-    bottom: 0;
+    inset: auto 14px 2px;
     height: 2px;
-    background: var(--primary);
+    border-radius: 1px;
+    overflow: hidden;
+    pointer-events: none;
+  }
+  .run i {
+    display: block;
+    height: 100%;
+    background: var(--accent-text);
     transform-origin: left;
     transition: transform var(--motion-default-effects);
-    pointer-events: none;
   }
 </style>

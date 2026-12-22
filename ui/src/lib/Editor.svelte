@@ -1,8 +1,13 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { api, fileUrl, inTauri, pickSave, type AppStatus, type ExportResult, type FillMode, type Format, type NRect, type Preview, type Projection, type View } from "./api";
+  import { api, fileUrl, inTauri, pickSave, type AppStatus, type FillMode, type NRect, type Preview, type Projection, type View } from "./api";
   import CropOverlay from "./CropOverlay.svelte";
-  import type { CropPreset, Doc, Edit } from "./doc.svelte";
+  import ExportPanel from "./ExportPanel.svelte";
+  import Icon from "./Icon.svelte";
+  import { drop, pop } from "./motion";
+  import Palette from "./Palette.svelte";
+  import Segmented from "./Segmented.svelte";
+  import { fileName, type CropPreset, type Doc, type Edit } from "./doc.svelte";
 
   let { doc, status, onStatus }: { doc: Doc; status: AppStatus | null; onStatus: (s: AppStatus) => void } = $props();
 
@@ -20,22 +25,50 @@
   type Picture = { path: string; w: number; h: number; at: Shift };
   let computedAt: Shift = { dx: 0, dy: 0 };
   const pictureOf = (p: Preview): Picture => ({ path: p.path, w: p.width, h: p.height, at: computedAt });
-  let shown = $state<Picture>(untrack(() => pictureOf(preview)));
-  let incoming = $state<Picture | null>(null);
+  let shown = $state.raw<Picture>(untrack(() => pictureOf(preview)));
+  let incoming = $state.raw<Picture | null>(null);
   $effect(() => {
     if (preview.path !== untrack(() => shown.path)) incoming = pictureOf(preview);
   });
 
+  // --- place of the picture ----------------------------------------------------
+  /** What the export will contain is shown: frame and filling. */
+  const framed = $derived(edit.tab === "crop" || doc.exporting);
+  const wrapH = $derived(info.is360 && (edit.view.projection === "auto" || edit.view.projection === "cylindrical" || edit.view.projection === "spherical"));
   let stageW = $state(0);
   let stageH = $state(0);
-  const PAD = 28;
+  let paletteH = $state(0);
+  // Between the bar and the palette. A panorama that goes all the way round has
+  // no sides: it runs from one edge of the window to the other.
   const disp = $derived.by(() => {
-    const aw = Math.max(1, stageW - 2 * PAD);
-    const ah = Math.max(1, stageH - 2 * PAD);
+    const side = framed ? 28 : wrapH ? 0 : 20;
+    const top = framed ? 80 : 68;
+    const bottom = paletteH + (framed ? 44 : 32);
+    const aw = Math.max(1, stageW - 2 * side);
+    const ah = Math.max(1, stageH - top - bottom);
     const s = Math.min(aw / shown.w, ah / shown.h);
     const w = shown.w * s;
     const h = shown.h * s;
-    return { x: (stageW - w) / 2, y: (stageH - h) / 2, w, h };
+    return { x: (stageW - w) / 2, y: top + (ah - h) / 2, w, h };
+  });
+
+  // From one screen to the other the picture moves and grows, from where it is.
+  let canvas: HTMLDivElement | undefined = $state();
+  let before: { disp: typeof disp; framed: boolean } | null = null;
+  let moving: Animation | null = null;
+  $effect.pre(() => {
+    const next = { disp, framed };
+    const old = before;
+    before = next;
+    if (!old || old.framed === next.framed || !canvas || !stageW) return;
+    const style = getComputedStyle(document.documentElement);
+    const m = new DOMMatrix(getComputedStyle(canvas).transform);
+    const k = (m.a * old.disp.w) / disp.w;
+    const x = m.e + m.a * old.disp.x - k * disp.x;
+    const y = m.f + m.a * old.disp.y - k * disp.y;
+    moving?.cancel();
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    moving = canvas.animate([{ transform: `matrix(${k},0,0,${k},${x},${y})` }, { transform: "none" }], { duration: 430, easing: style.getPropertyValue("--spring-z08").trim() });
   });
 
   // --- projection ----------------------------------------------------------
@@ -50,7 +83,9 @@
         ["mercator", "Mercator", true],
         ["little_planet", "Petite planète", base.hfov >= 300],
       ] as [Projection, string, boolean][]
-    ).filter((p) => p[2]),
+    )
+      .filter((p) => p[2])
+      .map(([id, label]) => ({ id, label })),
   );
 
   const viewBusy = $derived(!!busy && !busy.modal);
@@ -97,10 +132,9 @@
   /** What the picture on screen does not contain yet. */
   const drag = $derived({ dx: moved.dx - shown.at.dx, dy: moved.dy - shown.at.dy });
   let dragStart = $state<{ x: number; y: number; id: number } | null>(null);
-  const wrapH = $derived(info.is360 && (edit.view.projection === "auto" || edit.view.projection === "cylindrical" || edit.view.projection === "spherical"));
 
   function down(e: PointerEvent) {
-    if (edit.tab !== "projection" || busy?.modal || e.button !== 0) return;
+    if (framed || busy?.modal || e.button !== 0) return;
     dragStart = { x: e.clientX - moved.dx, y: e.clientY - moved.dy, id: e.pointerId };
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   }
@@ -124,15 +158,19 @@
   }
   /** Arrow keys: same as dragging, 5 degrees at a time. */
   function keys(e: KeyboardEvent) {
-    if (edit.tab !== "projection" || busy?.modal) return;
+    if (framed || busy?.modal) return;
     const step: Record<string, [number, number]> = { ArrowLeft: [-5, 0], ArrowRight: [5, 0], ArrowUp: [0, 5], ArrowDown: [0, -5] };
     const d = step[e.key];
     if (!d) return;
     e.preventDefault();
     applyView({ ...edit.view, yaw: edit.view.yaw + d[0], pitch: Math.max(-90, Math.min(90, edit.view.pitch + d[1])) });
   }
+  /** The picture just replaced, fading over the new one when its shape changed. */
+  let ghost = $state.raw<{ path: string; disp: typeof disp } | null>(null);
   function swapped() {
     if (!incoming) return;
+    // (after a drag nothing must be seen: the new picture is the one on screen)
+    if (Math.abs(incoming.w / incoming.h - shown.w / shown.h) > 0.01) ghost = { path: shown.path, disp };
     shown = incoming;
     incoming = null;
   }
@@ -164,7 +202,7 @@
   const holeShare = $derived(computeHoles(edit.crop));
   const hasHoles = $derived(holeShare > 0);
   const fillActive = $derived(edit.fillOn && hasHoles);
-  const percent = (v: number) => (v < 0.01 ? "moins de 1" : String(Math.round(v * 100)));
+  const percent = (v: number) => (v < 0.01 ? "Moins de 1" : String(Math.round(v * 100)));
 
   /** Holes in the middle of the picture reduce the largest full rectangle. */
   const hasInner = (p: Preview) => p.autocrop_filled.w * p.autocrop_filled.h > p.autocrop.w * p.autocrop.h * 1.001;
@@ -203,9 +241,9 @@
     }, 350);
   }
   $effect(() => () => clearTimeout(fillTimer));
-  // the crop and export screens show the filled picture (also in a project just opened)
+  // the framed picture is shown filled (also in a project just opened)
   $effect(() => {
-    if (edit.tab !== "projection") untrack(() => { if (!doc.fillPreview) refreshFill(); });
+    if (framed) untrack(() => { if (!doc.fillPreview) refreshFill(); });
   });
   $effect(() => {
     if (status && !status.ai_runtime && untrack(() => edit.fillMode) === "ai") edit.fillMode = "fast";
@@ -217,17 +255,16 @@
     void preview.path;
     api.fullSize(doc.id).then((s) => (fullSize = s)).catch(() => {});
   });
-  const outW = $derived(Math.round(fullSize[0] * edit.scale * edit.crop.w));
-  const outH = $derived(Math.round(fullSize[1] * edit.scale * edit.crop.h));
-  const tooBigJpeg = $derived(edit.format === "jpeg" && Math.max(outW, outH) > 65535);
-  const mp = $derived(((outW * outH) / 1e6).toFixed(1));
-  const lastExport = $derived<ExportResult | null>(doc.lastExport);
+  const cropW = $derived(Math.round(fullSize[0] * edit.crop.w));
+  const cropH = $derived(Math.round(fullSize[1] * edit.crop.h));
 
   async function doExport() {
     const { format, quality, scale } = edit;
     const ext = format === "jpeg" ? "jpg" : format === "png" ? "png" : "tif";
     const path = await pickSave("Enregistrer le panorama", `${doc.baseName}_panorama.${ext}`, format.toUpperCase(), ext);
     if (!path) return;
+    doc.exporting = false;
+    doc.lastExport = null;
     const fill: FillMode = fillActive ? edit.fillMode : "none";
     const crop = $state.snapshot(edit.crop);
     const r = await doc.run("Rendu en pleine résolution…", () => api.export(doc.id, { path, format, jpeg_quality: quality, scale, crop, fill }), { plan: fill === "none" ? "export" : "exportFill" });
@@ -249,144 +286,135 @@
   }
 
   const projName = (n: number) => ({ 0: "plane", 1: "cylindrique", 2: "sphérique", 4: "stéréographique", 5: "Mercator", 12: "Panini" })[n] ?? `projection ${n}`;
+  const MODES = [{ id: "projection", label: "Projection" }, { id: "crop", label: "Recadrage" }] as const;
+  const FRAMES = $derived([
+    { id: "auto" as const, label: "Sans vide", title: "Le plus grand cadre sans zone vide" },
+    ...(inner ? [{ id: "filled" as const, label: "Trous remplis", title: "Un cadre plus grand : seuls les trous au milieu de l'image sont remplis" }] : []),
+    { id: "bounds" as const, label: "Tout le contenu", title: "Toute l'image, bords et trous remplis" },
+  ]);
+  const FILLS = $derived([
+    { id: "ai" as const, label: "IA", disabled: !status?.ai_runtime, title: status?.ai_runtime ? "Reconstruction réaliste" : "Indisponible sur cette installation" },
+    { id: "fast" as const, label: "Rapide", title: "Interpolation lisse, instantanée" },
+  ]);
+  const tilt = (by: number) => applyView({ ...edit.view, roll: edit.view.roll + by });
+  const angle = $derived(`${edit.view.roll > 0 ? "+" : edit.view.roll < 0 ? "−" : ""}${Math.abs(Math.round(edit.view.roll))}°`);
 </script>
 
 <section class="editor">
   <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
-  <div class="stage" bind:clientWidth={stageW} bind:clientHeight={stageH} class:dragging={!!dragStart} class:grab={edit.tab === "projection"} onpointerdown={down} onpointermove={move} onpointerup={up} onpointercancel={up} onkeydown={keys} role="application" tabindex="0" aria-label="Aperçu du panorama (flèches pour le réorienter)">
-    <div class="pano" class:wrap={wrapH} style:left="{disp.x}px" style:top="{disp.y}px" style:width="{disp.w}px" style:height="{disp.h}px" style:--img="url('{fileUrl(shown.path)}')" style:--dx="{drag.dx}px" style:--dy="{drag.dy}px" class:dim={viewBusy}></div>
+  <div class="stage" bind:clientWidth={stageW} bind:clientHeight={stageH} class:dragging={!!dragStart} class:grab={!framed} onpointerdown={down} onpointermove={move} onpointerup={up} onpointercancel={up} onkeydown={keys} role="application" tabindex="0" aria-label="Aperçu du panorama (flèches pour le réorienter)">
+    <div class="canvas" bind:this={canvas}>
+      <div class="pano" class:wrap={wrapH} class:round={!wrapH || framed} style:left="{disp.x}px" style:top="{disp.y}px" style:width="{disp.w}px" style:height="{disp.h}px" style:--img="url('{fileUrl(shown.path)}')" style:--dx="{drag.dx}px" style:--dy="{drag.dy}px" class:dim={viewBusy}></div>
+      {#if ghost}
+        <img class="ghost" src={fileUrl(ghost.path)} alt="" style:left="{ghost.disp.x}px" style:top="{ghost.disp.y}px" style:width="{ghost.disp.w}px" style:height="{ghost.disp.h}px" onanimationend={() => (ghost = null)} />
+      {/if}
+      {#if fillActive && doc.fillPreview && framed}
+        {@const fillPreview = doc.fillPreview}
+        <img class="fill" src={fileUrl(fillPreview.path)} alt="" style:left="{disp.x + fillPreview.crop.x * disp.w}px" style:top="{disp.y + fillPreview.crop.y * disp.h}px" style:width="{fillPreview.crop.w * disp.w}px" style:height="{fillPreview.crop.h * disp.h}px" />
+      {/if}
+      {#if framed}
+        <CropOverlay {disp} fixed={doc.exporting} bind:crop={edit.crop} onchange={() => { edit.cropPreset = "custom"; changed(); }} />
+      {/if}
+    </div>
     {#if incoming}
       <img class="loader" src={fileUrl(incoming.path)} alt="" onload={swapped} onerror={swapped} />
     {/if}
-
-    {#if fillActive && doc.fillPreview && edit.tab !== "projection"}
-      {@const fillPreview = doc.fillPreview}
-      <img class="fill" src={fileUrl(fillPreview.path)} alt="" style:left="{disp.x + fillPreview.crop.x * disp.w}px" style:top="{disp.y + fillPreview.crop.y * disp.h}px" style:width="{fillPreview.crop.w * disp.w}px" style:height="{fillPreview.crop.h * disp.h}px" />
-    {/if}
-
-    {#if edit.tab !== "projection"}
-      <CropOverlay {disp} bind:crop={edit.crop} onchange={() => { edit.cropPreset = "custom"; changed(); }} />
-    {/if}
-
-    <div class="chips">
-      <span class="chip">{info.is360 ? (info.full_sphere ? "Sphère 360°" : "360°") : `${Math.round(info.hfov)}° × ${Math.round(info.vfov)}°`}</span>
-      <span class="chip">{projName(info.projection)}</span>
-      <span class="chip">{info.used_images.length} images</span>
-      {#if info.approx_images?.length}
-        <span class="chip warn" title="Images floues ou sans détail commun : placées d'après le mouvement de la caméra, des raccords peuvent se voir">{info.approx_images.length} image(s) placée(s) d'après le mouvement</span>
-      {/if}
-      {#if info.unconnected_images.length}
-        <span class="chip warn" title="Ces images ne recouvrent pas les autres et ont été écartées">{info.unconnected_images.length} image(s) non reliée(s)</span>
-      {/if}
-    </div>
-    {#if edit.tab === "projection"}
-      <div class="hint chip">Glissez l'image pour la réorienter</div>
-      <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div class="turn" onpointerdown={(e) => e.stopPropagation()}>
-        {#if rotated}
-          <button class="btn" onclick={() => applyView({ ...edit.view, yaw: 0, pitch: 0, roll: 0 })}>Réinitialiser</button>
-        {/if}
-        <button class="btn icon" title="Pencher de 1° vers la gauche" aria-label="Pencher de 1° vers la gauche" onclick={() => applyView({ ...edit.view, roll: edit.view.roll - 1 })}>⟲</button>
-        <button class="btn icon" title="Pencher de 1° vers la droite" aria-label="Pencher de 1° vers la droite" onclick={() => applyView({ ...edit.view, roll: edit.view.roll + 1 })}>⟳</button>
-      </div>
-    {/if}
-    {#if lastExport}
-      <div class="done" role="status">
-        <div>
-          <strong>Panorama enregistré</strong>
-          <div class="muted small">{lastExport.width} × {lastExport.height} px · {lastExport.path.split(/[\\/]/).pop()}</div>
-        </div>
-        <button class="btn" onclick={() => reveal(lastExport!.path)}>Afficher dans le dossier</button>
-        <button class="btn ghost" onclick={() => (doc.lastExport = null)} aria-label="Fermer">✕</button>
-      </div>
-    {/if}
-    {#if viewBusy && busy}
-      <div class="inline-busy" aria-live="polite">
-        <div class="track"><div class="bar" style:transform="scaleX({Math.max(0.04, busy.progress)})"></div></div>
-        <span class="chip">{busy.label} {busy.detail}</span>
-      </div>
-    {/if}
   </div>
 
-  <footer>
-    <div class="segmented tabs" role="tablist">
-      <button role="tab" aria-selected={edit.tab === "projection"} class:on={edit.tab === "projection"} onclick={() => (edit.tab = "projection")}>Projection</button>
-      <button role="tab" aria-selected={edit.tab === "crop"} class:on={edit.tab === "crop"} onclick={() => (edit.tab = "crop")}>Recadrage</button>
-      <button role="tab" aria-selected={edit.tab === "export"} class:on={edit.tab === "export"} onclick={() => (edit.tab = "export")}>Exporter</button>
-    </div>
-
-    <div class="panel">
+  <Palette bind:height={paletteH} progress={viewBusy && busy ? busy.progress : null}>
+    {#snippet controls()}
+      <Segmented tabs label="Réglages du panorama" options={[...MODES]} value={edit.tab} onpick={(id) => (edit.tab = id)} />
+      <span class="rule" aria-hidden="true"></span>
       {#if edit.tab === "projection"}
-        <div class="segmented">
-          {#each projections as [id, label]}
-            <button aria-pressed={edit.view.projection === id} class:on={edit.view.projection === id} onclick={() => applyView({ ...edit.view, projection: id })}>{label}</button>
-          {/each}
+        <Segmented label="Projection" options={projections} value={edit.view.projection} onpick={(id) => applyView({ ...edit.view, projection: id })} />
+        <div class="tilt" role="group" aria-label="Inclinaison">
+          <button class="btn icon plain" title="Pencher de 1° vers la gauche" aria-label="Pencher de 1° vers la gauche" onclick={() => tilt(-1)}><Icon name="left" /></button>
+          <span class="num" title="Inclinaison">{angle}</span>
+          <button class="btn icon plain" title="Pencher de 1° vers la droite" aria-label="Pencher de 1° vers la droite" onclick={() => tilt(1)}><Icon name="right" /></button>
         </div>
-      {:else if edit.tab === "crop"}
-        <div class="segmented">
-          <button aria-pressed={edit.cropPreset === "auto"} class:on={edit.cropPreset === "auto"} onclick={() => setPreset("auto")} title="Le plus grand cadre sans zone vide">Sans vide</button>
-          {#if inner}
-            <button aria-pressed={edit.cropPreset === "filled"} class:on={edit.cropPreset === "filled"} onclick={() => setPreset("filled")} title="Un cadre plus grand : seuls les trous au milieu de l'image sont remplis">Trous remplis</button>
-          {/if}
-          <button aria-pressed={edit.cropPreset === "bounds"} class:on={edit.cropPreset === "bounds"} onclick={() => setPreset("bounds")} title="Toute l'image, bords et trous remplis">Tout le contenu</button>
-          <button aria-pressed={edit.cropPreset === "custom"} class:on={edit.cropPreset === "custom"} disabled>Libre</button>
-        </div>
+      {:else}
+        <Segmented label="Cadre" options={FRAMES} value={edit.cropPreset === "custom" ? null : edit.cropPreset} onpick={setPreset} />
         {#if hasHoles}
-          <div class="group fillbox">
+          <div class="filling">
             <label class="switch">
               <input type="checkbox" bind:checked={edit.fillOn} onchange={changed} />
-              Remplir les zones vides
+              Remplir le vide
             </label>
             {#if edit.fillOn}
-              <div class="segmented small">
-                <button aria-pressed={edit.fillMode === "ai"} class:on={edit.fillMode === "ai"} disabled={!status?.ai_runtime} onclick={() => { edit.fillMode = "ai"; changed(); }} title={status?.ai_runtime ? "Reconstruction réaliste" : "Indisponible sur cette installation"}>IA</button>
-                <button aria-pressed={edit.fillMode === "fast"} class:on={edit.fillMode === "fast"} onclick={() => { edit.fillMode = "fast"; changed(); }} title="Interpolation lisse, instantanée">Rapide</button>
-              </div>
-              {#if edit.fillMode === "ai" && !status?.ai_model}
-                <span class="muted small">Le modèle IA (200 Mo) sera téléchargé une fois.</span>
-              {:else if doc.fillPreview}
-                <span class="muted small">{percent(holeShare)} % du cadre inventé · {doc.fillPreview.device}</span>
-              {/if}
-            {:else}
-              <span class="muted small">{percent(holeShare)} % du cadre est vide</span>
+              <Segmented label="Méthode de remplissage" options={FILLS} value={edit.fillMode === "none" ? null : edit.fillMode} onpick={(id) => { edit.fillMode = id; changed(); }} />
             {/if}
           </div>
-        {:else if inner && edit.cropPreset === "auto"}
-          <span class="muted small">Un trou au milieu de l'image réduit ce cadre : « Trous remplis » le garde entier.</span>
         {/if}
-      {:else}
-        <div class="segmented">
-          {#each [["jpeg", "JPEG"], ["png", "PNG"], ["tiff", "TIFF"]] as [id, label]}
-            <button aria-pressed={edit.format === id} class:on={edit.format === id} onclick={() => (edit.format = id as Format)}>{label}</button>
-          {/each}
-        </div>
-        {#if edit.format === "jpeg"}
-          <label class="field slider">Qualité {edit.quality}<input type="range" min="60" max="100" bind:value={edit.quality} /></label>
-        {/if}
-        <label class="field slider" title="{mp} mégapixels">Taille {Math.round(edit.scale * 100)} % · {outW} × {outH} px<input type="range" min="0.1" max="1" step="0.05" bind:value={edit.scale} /></label>
-        <div class="group end">
-          {#if tooBigJpeg}<span class="chip warn">Trop grand pour JPEG</span>{/if}
-          <button class="btn ghost" onclick={saveHugin} title="Pour retoucher dans Hugin">Projet Hugin…</button>
-          <button class="btn primary large" disabled={tooBigJpeg || !!busy} onclick={doExport}>Exporter…</button>
-        </div>
       {/if}
-    </div>
-  </footer>
+    {/snippet}
+    {#snippet caption()}
+      {#if viewBusy && busy}
+        <span class="inline-busy num" aria-live="polite">{busy.label} {busy.detail}</span>
+      {:else if edit.tab === "projection"}
+        <span class="facts">
+          {info.is360 ? (info.full_sphere ? "Sphère 360°" : "360°") : `${Math.round(info.hfov)}° × ${Math.round(info.vfov)}°`} · {projName(info.projection)} · {info.used_images.length} images
+          {#if info.approx_images?.length}
+            <span class="warn" title="Images floues ou sans détail commun : placées d'après le mouvement de la caméra, des raccords peuvent se voir"><Icon name="warn" size={14} />{info.approx_images.length} placée{info.approx_images.length > 1 ? "s" : ""} d'après le mouvement</span>
+          {/if}
+          {#if info.unconnected_images.length}
+            <span class="warn" title="Ces images ne recouvrent pas les autres et ont été écartées"><Icon name="warn" size={14} />{info.unconnected_images.length} écartée{info.unconnected_images.length > 1 ? "s" : ""}, sans lien avec les autres</span>
+          {/if}
+        </span>
+      {:else}
+        <span class="facts num">
+          {#if fullSize[0]}{cropW} × {cropH} px ·{/if}
+          {#if !hasHoles}
+            {inner && edit.cropPreset === "auto" ? "un trou au milieu de l'image réduit ce cadre, « Trous remplis » le garde entier" : "aucune zone vide"}
+          {:else if !edit.fillOn}
+            {percent(holeShare).toLowerCase()} % du cadre est vide
+          {:else if edit.fillMode === "ai" && !status?.ai_model}
+            le modèle IA (200 Mo) sera téléchargé une seule fois
+          {:else}
+            {percent(holeShare).toLowerCase()} % du cadre est inventé{doc.fillPreview ? ` · ${doc.fillPreview.device}` : ""}
+          {/if}
+        </span>
+      {/if}
+      {#if edit.tab === "projection"}
+        {#if rotated}
+          <button class="btn plain reset" onclick={() => applyView({ ...edit.view, yaw: 0, pitch: 0, roll: 0 })}>Réinitialiser l'orientation</button>
+        {:else}
+          <span>Glissez l'image pour la réorienter</span>
+        {/if}
+      {/if}
+    {/snippet}
+  </Palette>
 
+  {#if doc.exporting}
+    <div class="corner" transition:pop>
+      <ExportPanel {edit} {fullSize} busy={!!busy} onExport={doExport} onHugin={saveHugin} onClose={() => (doc.exporting = false)} />
+    </div>
+  {:else if doc.lastExport}
+    {@const done = doc.lastExport}
+    <div class="corner" transition:drop>
+      <div class="done glass" role="status">
+        <span class="ok"><Icon name="check" size={16} /></span>
+        <div class="told">
+          <strong>Panorama exporté</strong>
+          <span class="quiet" title={done.path}>{fileName(done.path)}</span>
+          <span class="quiet num">{done.width} × {done.height} px</span>
+        </div>
+        <button class="btn icon plain" onclick={() => (doc.lastExport = null)} title="Fermer" aria-label="Fermer"><Icon name="close" size={16} /></button>
+        <button class="btn show" onclick={() => reveal(done.path)}>Afficher dans le dossier</button>
+      </div>
+    </div>
+  {/if}
 </section>
 
 <style>
   .editor {
-    display: grid;
-    grid-template-rows: 1fr auto;
-    height: 100%;
     position: relative;
+    height: 100%;
   }
   .stage {
-    position: relative;
+    position: absolute;
+    inset: 0;
     overflow: hidden;
-    background:
-      radial-gradient(circle at 50% 40%, #1b1d22 0%, var(--surface-dim) 70%);
+    background: var(--stage);
     touch-action: none;
   }
   .stage.grab {
@@ -395,31 +423,32 @@
   .stage.dragging {
     cursor: grabbing;
   }
+  .canvas {
+    position: absolute;
+    inset: 0;
+    transform-origin: 0 0;
+  }
   .pano {
     position: absolute;
     /* checkerboard shows empty (transparent) areas */
     background:
       var(--img) center / 100% 100% no-repeat,
-      repeating-conic-gradient(#25272c 0% 25%, #1e2024 0% 50%) 0 0 / 16px 16px;
-    border-radius: 4px;
+      repeating-conic-gradient(var(--check-a) 0% 25%, var(--check-b) 0% 50%) 0 0 / 16px 16px;
     transform: translate(var(--dx), var(--dy));
-    transition:
-      opacity var(--motion-default-effects),
-      filter var(--motion-default-effects);
-    box-shadow: 0 12px 40px rgb(0 0 0 / 0.5);
+    transition: filter var(--motion-default-effects);
   }
-  .stage.dragging .pano {
-    transition: none;
+  .pano.round {
+    border-radius: 4px;
   }
   .pano.wrap {
     /* a 360° panorama scrolls endlessly sideways */
     transform: translate(0, var(--dy));
     background:
       var(--img) calc(var(--dx)) 0 / 100% 100% repeat-x,
-      repeating-conic-gradient(#25272c 0% 25%, #1e2024 0% 50%) 0 0 / 16px 16px;
+      repeating-conic-gradient(var(--check-a) 0% 25%, var(--check-b) 0% 50%) 0 0 / 16px 16px;
   }
   .pano.dim {
-    filter: saturate(0.6) brightness(0.8);
+    filter: saturate(0.6) brightness(0.85);
     /* most views are ready before that */
     transition-delay: 600ms;
   }
@@ -430,136 +459,101 @@
     opacity: 0;
     pointer-events: none;
   }
-  .fill {
+  .fill,
+  .ghost {
     position: absolute;
     pointer-events: none;
-    animation: fadein var(--motion-slow-effects) both;
   }
-  @keyframes fadein {
+  .fill {
+    animation: appear var(--motion-slow-effects) both;
+  }
+  .ghost {
+    animation: appear var(--motion-default-effects) reverse both;
+  }
+  @keyframes appear {
     from {
       opacity: 0;
     }
   }
-  .chips {
-    position: absolute;
-    left: var(--s-4);
-    top: var(--s-4);
-    display: flex;
-    gap: var(--s-2);
-    pointer-events: none;
+  .rule {
+    width: 1px;
+    height: 20px;
+    background: var(--line);
   }
-  .hint {
-    position: absolute;
-    left: 50%;
-    bottom: var(--s-4);
-    transform: translateX(-50%);
-    pointer-events: none;
-    animation: fadein var(--motion-slow-effects) both;
-  }
-  .turn {
-    position: absolute;
-    right: var(--s-4);
-    bottom: var(--s-4);
-    display: flex;
-    gap: var(--s-2);
-  }
-  .turn .btn {
-    min-height: 36px;
-    background: rgb(40 42 48 / 0.85);
-  }
-  .turn .btn:hover {
-    background: var(--surface-container-highest);
-  }
-  .turn .icon {
-    width: 36px;
-  }
-  .inline-busy {
-    animation: fadein var(--motion-default-effects) 350ms both;
-    position: absolute;
-    inset: 0 0 auto 0;
-    display: grid;
-    justify-items: center;
-    gap: var(--s-3);
-    pointer-events: none;
-  }
-  .inline-busy .track {
-    width: 100%;
-    height: 3px;
-    background: transparent;
-  }
-  .inline-busy .bar {
-    height: 100%;
-    background: var(--primary);
-    transform-origin: left;
-    transition: transform var(--motion-default-spatial);
-  }
-  footer {
+  .tilt {
     display: flex;
     align-items: center;
-    gap: var(--s-5);
-    min-height: 76px;
-    padding: var(--s-3) var(--s-5);
-    border-top: 1px solid var(--outline-variant);
-    background: var(--surface-container-low);
-    flex-wrap: wrap;
-  }
-  .panel {
-    flex: 1;
-    display: flex;
-    align-items: center;
-    gap: var(--s-4);
-    flex-wrap: wrap;
-    min-height: 52px;
-    min-width: 0;
-  }
-  .group {
-    display: flex;
-    align-items: center;
-    gap: var(--s-2);
-  }
-  .group.end {
     margin-left: auto;
   }
-  .fillbox {
-    gap: var(--s-4);
+  .tilt .num {
+    min-width: 30px;
+    text-align: center;
+    font-weight: 600;
   }
-  .small {
-    font-size: 12px;
-  }
-  .segmented.small button {
-    min-height: 30px;
-    padding: 0 var(--s-3);
-  }
-  .icon {
-    width: 40px;
-    padding: 0;
-    font-size: 18px;
-  }
-  .slider {
-    flex: 1 1 150px;
-    min-width: 150px;
-    max-width: 260px;
-    text-transform: none;
-    letter-spacing: 0;
-    white-space: nowrap;
-  }
-  .done {
-    position: absolute;
-    right: var(--s-5);
-    bottom: calc(var(--s-4) + 48px);
+  .filling {
     display: flex;
     align-items: center;
-    gap: var(--s-4);
-    padding: var(--s-3) var(--s-3) var(--s-3) var(--s-5);
-    border-radius: var(--r-l);
-    background: var(--surface-container-high);
-    box-shadow: 0 12px 32px rgb(0 0 0 / 0.45);
-    animation: rise var(--motion-default-spatial) both;
+    gap: var(--s-3);
+    margin-left: auto;
   }
-  @keyframes rise {
-    from {
-      opacity: 0;
-      transform: translateY(24px);
-    }
+  .facts {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .warn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: var(--s-3);
+    color: var(--warn);
+    font-weight: 600;
+    vertical-align: bottom;
+  }
+  .inline-busy {
+    animation: appear var(--motion-default-effects) 350ms both;
+  }
+  .reset {
+    min-height: 26px;
+    margin-right: -6px;
+    padding: 0 10px;
+    color: var(--text);
+    font-size: 12px;
+  }
+  /* under the button they come from */
+  .corner {
+    position: absolute;
+    top: var(--bar);
+    right: var(--s-4);
+    transform-origin: calc(100% - 48px) 0;
+    z-index: 15;
+  }
+  .done {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: var(--s-3);
+    width: 300px;
+    padding: var(--s-3);
+    border-radius: var(--r-panel);
+  }
+  .ok {
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+  .told {
+    display: grid;
+  }
+  .told span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .show {
+    grid-column: 1 / -1;
   }
 </style>
