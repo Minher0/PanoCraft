@@ -54,7 +54,7 @@ import java.util.regex.Pattern;
 public class MainActivity extends Activity {
     private static final int PHOTOS = 1, VIDEO = 2;
     /** "[  12.3s]  42%  match     Recherche des repères… 3 / 12 images" */
-    private static final Pattern LINE = Pattern.compile("\\[\\s*([\\d.]+)s\\]\\s+(\\d+)%\\s+(\\S+)\\s+(.*)");
+    private static final Pattern LINE = Pattern.compile("\\[\\s*([\\d.]+)s\\]\\s+([\\d.]+)%\\s+(\\S+)\\s+(.*)");
 
     private Button photos, video, start, save, share;
     private RadioGroup size, fill;
@@ -283,7 +283,7 @@ public class MainActivity extends Activity {
                         step = m.group(3);
                         since = t;
                     }
-                    int pct = Integer.parseInt(m.group(2));
+                    int pct = Math.round(Float.parseFloat(m.group(2)));
                     String what = m.group(4).trim();
                     runOnUiThread(() -> {
                         bar.setProgress(pct);
