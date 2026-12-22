@@ -2,16 +2,15 @@
 //   node scripts/e2e_update_windows.mjs <installer.exe> <out>
 // The installer just built is offered as a version 9.9.9. It must close
 // PanoCraft, run, and open it again.
-import { chromium } from "playwright-core";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 const [setup, out] = process.argv.slice(2);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const ps = (c) => execFileSync("powershell", ["-NoProfile", "-Command", c], { encoding: "utf8" }).trim();
+const ps = (c) => execFileSync("powershell", ["-NoProfile", "-EncodedCommand", Buffer.from(`$ProgressPreference = "SilentlyContinue"; ${c}`, "utf16le").toString("base64")], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
 const pids = () => ps("(Get-Process panocraft -ErrorAction SilentlyContinue).Id -join ' '").split(" ").filter(Boolean);
 const until = async (what, f, seconds) => {
   for (let i = 0; i < seconds; i++) {
@@ -20,6 +19,18 @@ const until = async (what, f, seconds) => {
   }
   throw new Error(what);
 };
+
+const shot = (n) => ps(`Add-Type -AssemblyName System.Windows.Forms, System.Drawing; $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height; [System.Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size); $i.Save('${resolve(out, n)}.png')`);
+/** Presses a button of the window as a screen reader would; false if it is not there. */
+const press = (label) =>
+  ps(`Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$a = [System.Windows.Automation.AutomationElement]
+$p = Get-Process panocraft -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1
+if (-not $p) { 'non'; exit }
+$w = $a::FromHandle($p.MainWindowHandle)
+$b = $w.FindFirst('Descendants', (New-Object System.Windows.Automation.PropertyCondition($a::NameProperty, '${label}')))
+if (-not $b) { 'non'; exit }
+$b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); 'oui'`).endsWith("oui");
 
 const at = "http://127.0.0.1:8765";
 const name = "PanoCraft_9.9.9_x64-setup.exe";
@@ -33,29 +44,29 @@ try {
   // what the former version left, that the new one removes
   const leftover = join(exe, "..", "DirectML.dll");
   writeFileSync(leftover, "x");
-  const env = { ...process.env, PANOCRAFT_UPDATES: `${at}/latest`, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=9222" };
-  spawn(exe, [], { env, detached: true, stdio: "ignore" }).unref();
-  let browser;
-  await until("l'application s'ouvre", async () => (browser = await chromium.connectOverCDP("http://127.0.0.1:9222").catch(() => null)), 60);
-  const page = browser.contexts()[0].pages()[0];
-  await page.waitForSelector(".update .install", { timeout: 30000 });
-  await page.click('.update button:has-text("Ce qui change")');
-  await sleep(700);
-  await page.screenshot({ path: join(out, "mise-a-jour.png") });
+  spawn(exe, [], { env: { ...process.env, PANOCRAFT_UPDATES: `${at}/latest` }, detached: true, stdio: "ignore" }).unref();
+  await until("la nouvelle version est proposee", () => press("Ce qui change"), 60);
+  await sleep(1200);
+  shot("maj-1-proposee");
   const [old] = pids();
   const t0 = Date.now();
-  await page.click(".update .install");
+  if (!press("Mettre à jour")) throw new Error("bouton introuvable");
   await until("PanoCraft se ferme", () => !pids().includes(old), 90);
   await until("il se rouvre", () => pids().length > 0, 120);
   console.log(`en ${Math.round((Date.now() - t0) / 1000)} s`);
   await until("les restes de l'ancienne version sont partis", () => !existsSync(leftover), 20);
   if (statSync(exe).size < 1e6) throw new Error("programme abime");
-  await sleep(6000);
+  await sleep(8000);
+  shot("maj-2-rouvert");
   if (!pids().length) throw new Error("PanoCraft ne reste pas ouvert");
   console.log("TOUT EST BON");
   process.exitCode = 0;
 } catch (e) {
   console.log("ECHEC", e.message);
+  try {
+    shot("maj-echec");
+    console.log(ps("Get-Process panocraft, msedgewebview2, *setup* -ErrorAction SilentlyContinue | Format-Table Id, ProcessName, MainWindowTitle | Out-String"));
+  } catch {}
   process.exitCode = 1;
 } finally {
   server.close();

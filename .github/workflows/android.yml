@@ -106,7 +106,8 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: gradle
         with:
           path: |
             ~/.gradle/caches
@@ -127,11 +128,21 @@ jobs:
             mkdir -p "$WORK/$abi"; tar xf engines/android-engine-$abi/engine.tar -C "$WORK/$abi"
           done
           ABI=x86_64 android/jni.sh
-          ui/node_modules/.bin/tauri android build --ci --debug --apk --target x86_64
+          # Gradle's libraries come from Maven, which now and then answers
+          # "too many requests": later is fine
+          build() { for wait in 60 180 300 0; do ui/node_modules/.bin/tauri android build --ci --debug --apk --target x86_64 "$@" && return; [ $wait = 0 ] || { echo "nouvel essai dans $wait s"; sleep $wait; }; done; return 1; }
+          build
           cp $O/debug/*.apk panocraft-emulator.apk
           # the same, said to be newer: what the first one updates to
-          ui/node_modules/.bin/tauri android build --ci --debug --apk --target x86_64 --config '{"version":"9.0.0"}'
+          build --config '{"version":"9.0.0"}'
           cp $O/debug/*.apk panocraft-newer.apk
+      - uses: actions/cache/save@v4
+        if: steps.gradle.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ steps.gradle.outputs.cache-primary-key }}
       - name: In an emulated Android
         timeout-minutes: 35
         env:
@@ -169,7 +180,7 @@ jobs:
           L=src-tauri/gen/android/app/src/main/jniLibs O=src-tauri/gen/android/app/build/outputs/apk/universal
           rm -rf "$L"
           ABI=arm64-v8a android/jni.sh
-          ui/node_modules/.bin/tauri android build --ci --apk --target aarch64
+          for wait in 60 180 300 0; do ui/node_modules/.bin/tauri android build --ci --apk --target aarch64 && break; [ $wait = 0 ] && exit 1; sleep $wait; done
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           "$BT/zipalign" -f -p 4 $O/release/*.apk aligned.apk
           apk=PanoCraft_$(jq -r .version src-tauri/tauri.conf.json)_android.apk
