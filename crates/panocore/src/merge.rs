@@ -343,11 +343,90 @@ fn gap(a: &Thumb, b: &Thumb, x: usize, y: usize) -> f32 {
     (fine / 3.0 + 0.1 * wide / 3.0).min(BLIND)
 }
 
+/// Fewer, larger cells to begin with.
+const ROUGH: usize = 4;
+
+impl Thumb {
+    /// The same on cells `ROUGH` times as large.
+    fn rough(&self) -> Thumb {
+        let (x, y) = (self.x / ROUGH, self.y / ROUGH);
+        let (w, h) = ((self.x + self.w).div_ceil(ROUGH) - x, (self.y + self.h).div_ceil(ROUGH) - y);
+        let mut t = Thumb { x, y, w, h, px: vec![[0.0; 4]; w * h], detail: vec![[0.0; 3]; w * h], price: vec![0.0; w * h] };
+        let mut n = vec![0f32; w * h];
+        for k in 0..self.w * self.h {
+            let o = ((self.y + k / self.w) / ROUGH - y) * w + (self.x + k % self.w) / ROUGH - x;
+            let (p, d) = (self.px[k], self.detail[k]);
+            if p[3] > 0.0 {
+                n[o] += 1.0;
+                (0..4).for_each(|c| t.px[o][c] += p[c]);
+                (0..3).for_each(|c| t.detail[o][c] += d[c]);
+                t.price[o] += self.price[k];
+            }
+        }
+        // a cell counts for its area, a seam for its length: the price of a
+        // place weighs more against that of the seams
+        let whole = (ROUGH * ROUGH) as f32;
+        for (o, &n) in n.iter().enumerate() {
+            if n > 0.0 {
+                (0..3).for_each(|c| t.px[o][c] /= n);
+                (0..3).for_each(|c| t.detail[o][c] /= n);
+                t.px[o][3] /= whole;
+                t.price[o] = (t.price[o] + (whole - n) * RIM) / ROUGH as f32;
+            } else {
+                t.price[o] = f32::INFINITY;
+            }
+        }
+        t
+    }
+}
+
 /// Which picture each cell is taken from.
 fn seams(layers: &[&Thumb], c: &Canvas, ctx: &JobCtx) -> Result<Vec<u16>> {
+    if c.gw.min(c.gh) < 24 * ROUGH {
+        return cuts(layers, c, None, ctx);
+    }
+    // where they go, roughly; then their exact course, near there only
+    let rough = Canvas { gw: c.gw.div_ceil(ROUGH), gh: c.gh.div_ceil(ROUGH), q: c.q * ROUGH, ..*c };
+    let small: Vec<Thumb> = layers.par_iter().map(|t| t.rough()).collect();
+    let first = cuts(&small.iter().collect::<Vec<_>>(), &rough, None, &ctx.sub(0.0, 0.4))?;
+    let owner: Vec<u16> = (0..c.gw * c.gh).map(|k| first[k / c.gw / ROUGH * rough.gw + k % c.gw / ROUGH]).collect();
+    cuts(layers, c, Some(owner), &ctx.sub(0.4, 1.0))
+}
+
+/// Same, on this grid. `known`: an answer to improve, around its seams only.
+fn cuts(layers: &[&Thumb], c: &Canvas, known: Option<Vec<u16>>, ctx: &JobCtx) -> Result<Vec<u16>> {
     let n = c.gw * c.gh;
     let mut owner = vec![NOBODY; n];
     let mut cost = vec![f32::INFINITY; n];
+    let mut free = vec![known.is_none(); n];
+    if let Some(known) = known {
+        for (k, t) in layers.iter().enumerate() {
+            for j in 0..t.h {
+                for i in 0..t.w {
+                    let o = (t.y + j) * c.gw + t.x + i;
+                    if known[o] == k as u16 && t.price[j * t.w + i].is_finite() {
+                        owner[o] = k as u16;
+                        cost[o] = f32::NEG_INFINITY;
+                    }
+                }
+            }
+        }
+        const NEAR: i64 = 2 * ROUGH as i64;
+        for (k, _) in owner.iter().enumerate() {
+            let (x, y) = (k % c.gw, k / c.gw);
+            let right = if x + 1 < c.gw { k + 1 } else if c.wrap { k + 1 - c.gw } else { k };
+            let below = if y + 1 < c.gh { k + c.gw } else { k };
+            if owner[k] == owner[right] && owner[k] == owner[below] && owner[k] != NOBODY {
+                continue;
+            }
+            for b in (y as i64 - NEAR).max(0)..=(y as i64 + NEAR).min(c.gh as i64 - 1) {
+                for a in x as i64 - NEAR..=x as i64 + NEAR {
+                    let a = if c.wrap { a.rem_euclid(c.gw as i64) } else { a.clamp(0, c.gw as i64 - 1) };
+                    free[b as usize * c.gw + a as usize] = true;
+                }
+            }
+        }
+    }
     for (k, t) in layers.iter().enumerate() {
         for j in 0..t.h {
             for i in 0..t.w {
@@ -394,7 +473,7 @@ fn seams(layers: &[&Thumb], c: &Canvas, ctx: &JobCtx) -> Result<Vec<u16>> {
             let mut cells: Vec<(usize, usize)> = Vec::new();
             for j in 0..t.h {
                 for i in 0..t.w {
-                    if t.price[j * t.w + i].is_finite() && owner[(t.y + j) * c.gw + t.x + i] != me {
+                    if t.price[j * t.w + i].is_finite() && free[(t.y + j) * c.gw + t.x + i] && owner[(t.y + j) * c.gw + t.x + i] != me {
                         node[j * t.w + i] = cells.len() as u32;
                         cells.push((t.x + i, t.y + j));
                     }
@@ -682,6 +761,12 @@ fn spread(owner: &mut [u16], w: usize) {
 pub fn merge(files: &[PathBuf], crop: CropLrtb, wrap: bool, ctx: &JobCtx) -> Result<DynamicImage> {
     let (w, h) = ((crop.right - crop.left).max(1) as usize, (crop.bottom - crop.top).max(1) as usize);
     let c = Canvas::new(w, h, wrap);
+    let began = std::time::Instant::now();
+    let tell = |what: &str| {
+        if std::env::var_os("PANOCRAFT_VERBOSE").is_some() {
+            eprintln!("  fusion : {what} à {:.1} s", began.elapsed().as_secs_f32());
+        }
+    };
     let done = std::sync::atomic::AtomicUsize::new(0);
     const LABEL: &str = "Fusion des images…";
     let read = ctx.sub(0.0, 0.25);
@@ -704,8 +789,10 @@ pub fn merge(files: &[PathBuf], crop: CropLrtb, wrap: bool, ctx: &JobCtx) -> Res
         .flatten()
         .collect();
     let deep = layers.iter().any(|l| l.deep);
+    tell("lecture");
     let cells = seams(&layers.iter().map(|l| &l.thumb).collect::<Vec<_>>(), &c, &ctx.sub(0.25, 0.5))?;
 
+    tell("coutures");
     // --- the coarse scales, everywhere at once. A canvas that wraps goes on a
     // little beyond its borders.
     let beyond = if wrap { (w / 2).div_ceil(COARSE).min(2048 / COARSE).max(AROUND / COARSE + 1) * COARSE } else { 0 };
@@ -761,6 +848,7 @@ pub fn merge(files: &[PathBuf], crop: CropLrtb, wrap: bool, ctx: &JobCtx) -> Res
         base.extend(g.into_iter().next());
     }
     let broad = collapse(sum, cw, ch, None);
+    tell("grandes échelles");
     ctx.check()?;
 
     // --- the fine ones, by tiles, row of tiles after row of tiles
@@ -872,6 +960,7 @@ pub fn merge(files: &[PathBuf], crop: CropLrtb, wrap: bool, ctx: &JobCtx) -> Res
             }
         }
     }
+    tell("détails");
     write.report("blend", LABEL, 1.0);
     Ok(if deep {
         DynamicImage::ImageRgba16(image::ImageBuffer::from_raw(w as u32, h as u32, out16).context("taille")?)

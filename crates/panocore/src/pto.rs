@@ -322,6 +322,14 @@ impl Pto {
         let mut lines: Vec<Line> = self.p().cloned().map(Line::P).into_iter().collect();
         lines.extend(self.lines.iter().filter(|l| matches!(l, Line::Other(t) if t.starts_with("m "))).cloned());
         lines.extend(images.iter().filter_map(|&i| own(i)).map(Line::I));
+        // the parts masked out of each one
+        lines.extend(self.lines.iter().filter_map(|l| {
+            let Line::K(k) = l else { return None };
+            let i = k.get_f64("i")? as usize;
+            let mut k = k.clone();
+            k.set("i", images.iter().position(|&j| j == i)?.to_string());
+            Some(Line::K(k))
+        }));
         Pto { lines }
     }
 

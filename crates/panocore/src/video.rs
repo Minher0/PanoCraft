@@ -595,7 +595,7 @@ pub fn select(motion: &Motion, opts: SelectOptions) -> Result<Vec<usize>> {
     let fps = sphere.footprints(&motion.cams(), &motion.lens);
     // the matching moves the frames a little from where they were tracked:
     // edges that just touch would open
-    let margin = 0.06 * motion.lens.w.min(motion.lens.h);
+    let margin = if motion.recorded { 0.09 } else { 0.06 } * motion.lens.w.min(motion.lens.h);
     let inner = sphere.footprints_within(&motion.cams(), &motion.lens, margin);
     let mut stretches: Vec<Vec<usize>> = Vec::new();
     for i in 0..frames.len() {
@@ -701,7 +701,8 @@ fn select_best(frames: &[FrameStat], ids: &[usize], sphere: &Sphere, fps: &[Vec<
     for _ in 0..40 {
         let gains: Vec<f64> = pool.par_iter().map(|&i| area(&inner[i], &|c| !cov.covered[c] && !near_edge[c])).collect();
         let Some((k, top)) = gains.iter().zip(&price).map(|(g, p)| g / p).enumerate().max_by(|a, b| a.1.total_cmp(&b.1)) else { break };
-        if gains[k] < 0.0002 * whole_sphere || top <= 0.0 {
+        // (about two cells: a hole that small already shows)
+        if gains[k] < 0.00008 * whole_sphere || top <= 0.0 {
             break;
         }
         sel.push(pool[k]);

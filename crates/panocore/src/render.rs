@@ -62,7 +62,8 @@ pub fn render(engine: &Engine, job: &RenderJob, ctx: &JobCtx) -> Result<Canvas> 
     if std::env::var_os("PANOCRAFT_ENBLEND").is_none() {
         // (what follows is the way out should this one fail)
         match crate::merge::merge(&layers, crop, job.wrap, &ctx.sub(w_project, 1.0)) {
-            Ok(img) => {
+            Ok(mut img) => {
+                small_holes(&mut img, &pto, job.wrap, ctx)?;
                 for l in &layers {
                     let _ = std::fs::remove_file(l);
                 }
@@ -129,6 +130,81 @@ pub fn render(engine: &Engine, job: &RenderJob, ctx: &JobCtx) -> Result<Canvas> 
     let _ = std::fs::remove_file(&out);
     ctx.report("blend", "Fusion des images…", 1.0);
     Ok(canvas)
+}
+
+/// Largest hole completed without being asked, as a share of all that is seen
+/// around: some 5° across on a whole sphere.
+const SMALL: f64 = 0.0006;
+
+/// A pinhole in the middle of the panorama (straight up, where a drone cannot
+/// look) is worse than a guess: it is completed from what surrounds it. The
+/// outside, and real holes, are left to the user.
+fn small_holes(img: &mut image::DynamicImage, pto: &Pto, wrap: bool, ctx: &JobCtx) -> Result<()> {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let sphere = wrap && pto.projection() == crate::align::proj::EQUIRECTANGULAR && h * 2 + 2 >= w;
+    let empty: Vec<bool> = match img {
+        image::DynamicImage::ImageRgba8(i) => i.as_raw().chunks_exact(4).map(|p| p[3] < 128).collect(),
+        image::DynamicImage::ImageRgba16(i) => i.as_raw().chunks_exact(4).map(|p| p[3] < 1 << 15).collect(),
+        _ => return Ok(()),
+    };
+    // what a pixel is worth: on a sphere those near the poles show very little
+    let worth = |y: usize| if sphere { (std::f64::consts::PI * ((y as f64 + 0.5) / h as f64 - 0.5)).cos() } else { 1.0 };
+    let all: f64 = (0..h).map(|y| worth(y) * w as f64).sum();
+    let mut done = vec![false; w * h];
+    for start in 0..w * h {
+        if !empty[start] || done[start] {
+            continue;
+        }
+        let mut hole = vec![start];
+        done[start] = true;
+        let (mut area, mut outside, mut k) = (0.0, false, 0);
+        while k < hole.len() {
+            let (x, y) = (hole[k] % w, hole[k] / w);
+            k += 1;
+            area += worth(y);
+            let mut go = |x: usize, y: usize| {
+                let o = y * w + x;
+                if empty[o] && !done[o] {
+                    done[o] = true;
+                    hole.push(o);
+                }
+            };
+            match (x > 0, wrap) {
+                (true, _) => go(x - 1, y),
+                (_, true) => go(w - 1, y),
+                _ => outside = true,
+            }
+            match (x + 1 < w, wrap) {
+                (true, _) => go(x + 1, y),
+                (_, true) => go(0, y),
+                _ => outside = true,
+            }
+            if y > 0 { go(x, y - 1) } else { outside |= !sphere }
+            if y + 1 < h { go(x, y + 1) } else { outside |= !sphere }
+        }
+        if outside || area > SMALL * all {
+            continue;
+        }
+        ctx.check()?;
+        // with what is around, on the scale of 8 bits
+        let (top, bottom) = hole.iter().fold((h, 0), |b, &o| (b.0.min(o / w), b.1.max(o / w)));
+        let (left, right) = hole.iter().fold((w, 0), |b, &o| (b.0.min(o % w), b.1.max(o % w)));
+        let around = (bottom - top + 1).max((right - left + 1).min(w / 16)).max(24);
+        let (y0, y1) = (top.saturating_sub(around), (bottom + 1 + around).min(h));
+        let whole = wrap && right - left + 1 + 2 * around >= w;
+        let (x0, x1) = if whole || left < around || right + around >= w { (0, w) } else { (left - around, right + 1 + around) };
+        let mut part = image::DynamicImage::crop_imm(img, x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32).to_rgba8();
+        crate::fill::fill(&mut part, wrap && (x0, x1) == (0, w), &JobCtx::silent())?;
+        for &o in &hole {
+            let p = part.get_pixel((o % w - x0) as u32, (o / w - y0) as u32).0;
+            match img {
+                image::DynamicImage::ImageRgba8(i) => i.put_pixel((o % w) as u32, (o / w) as u32, image::Rgba([p[0], p[1], p[2], 255])),
+                image::DynamicImage::ImageRgba16(i) => i.put_pixel((o % w) as u32, (o / w) as u32, image::Rgba([p[0] as u16 * 257, p[1] as u16 * 257, p[2] as u16 * 257, u16::MAX])),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Blends the layers with enblend into `out`. False when it gives up (for

@@ -18,7 +18,7 @@
 //! (preview, export, Hugin project) works as before on straight pictures.
 
 use crate::job::JobCtx;
-use crate::pto::Pto;
+use crate::pto::{Line, Params, Pto};
 use crate::rot::{self, M3, V3};
 use anyhow::{Context, Result};
 use image::GenericImageView;
@@ -982,18 +982,44 @@ impl Field {
         self.d.iter().map(|d| d[0].hypot(d[1])).fold(0.0, f32::max)
     }
 
-    /// Pixels to leave out on each side (left, right, top, bottom): they would
-    /// come from outside of the original.
-    fn margins(&self, w: usize, h: usize) -> [i64; 4] {
-        let mut m = [0f32; 4];
-        for (k, d) in self.d.iter().enumerate() {
-            let (x, y) = ((k % self.nx * STEP) as f32, (k / self.nx * STEP) as f32);
-            if x < 2.0 * STEP as f32 { m[0] = m[0].max(-d[0] - x) }
-            if x > w as f32 - 2.0 * STEP as f32 { m[1] = m[1].max(x.min(w as f32) + d[0] - w as f32) }
-            if y < 2.0 * STEP as f32 { m[2] = m[2].max(-d[1] - y) }
-            if y > h as f32 - 2.0 * STEP as f32 { m[3] = m[3].max(y.min(h as f32) + d[1] - h as f32) }
+    /// What would come from outside of the original, as polygons along the
+    /// sides: left out of the panorama.
+    fn outside(&self, w: usize, h: usize) -> Vec<Vec<[f32; 2]>> {
+        let (fw, fh) = (w as f32, h as f32);
+        let mut out = Vec::new();
+        for side in 0..4 {
+            let across = side < 2;
+            // the side goes along `n` nodes; on each, how deep it is missing
+            let n = if across { self.ny } else { self.nx };
+            let end = if across { fh } else { fw };
+            let deep: Vec<f32> = (0..n)
+                .map(|k| match side {
+                    0 => -self.d[k * self.nx][0],
+                    1 => self.d[k * self.nx + (w / STEP).min(self.nx - 1)][0],
+                    2 => -self.d[k][1],
+                    _ => self.d[(h / STEP).min(self.ny - 1) * self.nx + k][1],
+                })
+                .collect();
+            if deep.iter().all(|&v| v < 0.4) {
+                continue;
+            }
+            let place = |along: f32, v: f32| match side {
+                0 => [v, along],
+                1 => [fw - v, along],
+                2 => [along, v],
+                _ => [along, fh - v],
+            };
+            const EVERY: usize = 4;
+            let mut p = vec![place(-4.0, -4.0)];
+            for k in (0..n + EVERY).step_by(EVERY) {
+                let v = (k.saturating_sub(EVERY)..=(k + EVERY).min(n - 1)).map(|j| deep[j.min(n - 1)]).fold(0.0, f32::max);
+                let along = ((k * STEP) as f32).min(end + 4.0);
+                p.push(place(if k == 0 { -4.0 } else { along }, if v > 0.0 { v + 0.5 } else { -1.0 }));
+            }
+            p.push(place(end + 4.0, -4.0));
+            out.push(p);
         }
-        m.map(|v| if v > 0.5 { v.ceil() as i64 } else { 0 })
+        out
     }
 
     #[inline]
@@ -1265,14 +1291,14 @@ pub fn refine(pto: &mut Pto, images: &[PathBuf], used: &[usize], turning: Option
     // --- the pictures, straightened
     let count = std::sync::atomic::AtomicUsize::new(0);
     let mut paths = none;
-    let mut margins = vec![[0i64; 4]; n];
+    let mut outside: Vec<Vec<Vec<[f32; 2]>>> = vec![vec![]; n];
     for (k, &i) in used.iter().enumerate() {
         ctx.check()?;
         let field = Field::of(&model, i);
         if field.largest() > 0.5 {
             let name = images[i].file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| format!("{i:04}"));
             let l = &model.lenses[model.lens[i]];
-            margins[i] = field.margins(l.w as usize, l.h as usize);
+            outside[i] = field.outside(l.w as usize, l.h as usize);
             paths[i] = Some(straighten(&images[i], &dir.join(format!("{name}_r")), &field)?);
             count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1283,11 +1309,12 @@ pub fn refine(pto: &mut Pto, images: &[PathBuf], used: &[usize], turning: Option
     for (i, img) in pto.images_mut().into_iter().enumerate() {
         if let Some(p) = &paths[i] {
             img.set_str("n", &p.to_string_lossy());
-            let l = &model.lenses[model.lens[i]];
-            let m = margins[i];
-            if m != [0; 4] && !l.fisheye && img.get("S").is_none() {
-                img.set("S", format!("{},{},{},{}", m[0], l.w as i64 - m[1], m[2], l.h as i64 - m[3]));
-            }
+        }
+    }
+    for (i, polygons) in outside.iter().enumerate() {
+        for p in polygons {
+            let points: Vec<String> = p.iter().map(|q| format!("{:.1} {:.1}", q[0], q[1])).collect();
+            pto.lines.push(Line::K(Params::parse(&format!("i{i} t0 p\"{}\"", points.join(" ")))));
         }
     }
     Ok((report, paths))
