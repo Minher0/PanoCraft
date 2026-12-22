@@ -24,6 +24,7 @@ permissions:
 jobs:
   plan:
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     outputs:
       run: ${{ steps.plan.outputs.run }}
       from: ${{ steps.plan.outputs.from }}
@@ -42,6 +43,7 @@ jobs:
     needs: plan
     if: fromJSON(needs.plan.outputs.run).data
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -51,7 +53,7 @@ jobs:
           key: testdata-${{ hashFiles('scripts/make_test_data.py', 'scripts/heic_test.py') }}
       - if: steps.data.outputs.cache-hit != 'true'
         run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          scripts/apt.sh ffmpeg
           # (the Pillow of Ubuntu leaves the lens out of the photos)
           python3 -m venv py && py/bin/pip -q install numpy pillow pillow-heif
           py/bin/python scripts/make_test_data.py testdata & usual=$!
@@ -68,6 +70,7 @@ jobs:
     needs: plan
     if: fromJSON(needs.plan.outputs.run).ui
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -87,14 +90,14 @@ jobs:
     needs: [plan, data]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && fromJSON(needs.plan.outputs.run).core }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install Hugin, enblend, ffmpeg
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends hugin-tools enblend ffmpeg
+          scripts/apt.sh hugin-tools enblend ffmpeg
           # (the Pillow of Ubuntu leaves the lens out of the test photos)
           python3 -m venv py && py/bin/pip -q install numpy pillow
           echo "$PWD/py/bin" >> "$GITHUB_PATH"
@@ -126,6 +129,7 @@ jobs:
     needs: [plan, data]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && fromJSON(needs.plan.outputs.run).irregular }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -139,8 +143,7 @@ jobs:
           save-if: ${{ matrix.videos == 'rows' }}
       - name: Install Hugin, enblend, ffmpeg
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends hugin-tools enblend ffmpeg
+          scripts/apt.sh hugin-tools enblend ffmpeg
           # (the Pillow of Ubuntu leaves the lens out of the test photos)
           python3 -m venv py && py/bin/pip -q install numpy pillow
           echo "$PWD/py/bin" >> "$GITHUB_PATH"
@@ -163,6 +166,7 @@ jobs:
     needs: [plan, data]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && fromJSON(needs.plan.outputs.run)['app-e2e'] }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -174,8 +178,7 @@ jobs:
           cache-dependency-path: ui/package-lock.json
       - name: System packages
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends hugin-tools enblend ffmpeg python3-numpy python3-pil \
+          scripts/apt.sh hugin-tools enblend ffmpeg python3-numpy python3-pil \
             libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev webkit2gtk-driver xvfb
       - run: cargo install tauri-driver --locked
       - run: npm ci
@@ -199,6 +202,7 @@ jobs:
     needs: plan
     if: fromJSON(needs.plan.outputs.run).windows
     runs-on: windows-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -232,6 +236,7 @@ jobs:
     needs: [plan, data]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && fromJSON(needs.plan.outputs.run)['windows-engine'] }}
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -277,6 +282,7 @@ jobs:
     needs: [plan, windows, windows-engine]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && fromJSON(needs.plan.outputs.run)['windows-app'] }}
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -336,6 +342,7 @@ jobs:
     needs: plan
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && fromJSON(needs.plan.outputs.run).engine }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     strategy:
       matrix:
         abi: [arm64-v8a, x86_64]
@@ -347,7 +354,7 @@ jobs:
           path: engine.tar
           key: android-engine-${{ matrix.abi }}-${{ hashFiles('android/build*.sh', 'android/fetch-sources.sh', 'android/engine/**') }}
       - if: steps.engine.outputs.cache-hit != 'true'
-        run: sudo apt-get update && sudo apt-get install -y ninja-build perl nasm
+        run: scripts/apt.sh ninja-build perl nasm
       - if: steps.engine.outputs.cache-hit != 'true'
         run: |
           WORK=$PWD/android-work ABI=${{ matrix.abi }} android/build.sh
@@ -368,6 +375,7 @@ jobs:
     needs: [plan, data, engine]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && fromJSON(needs.plan.outputs.run).arm }}
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -382,7 +390,7 @@ jobs:
       - run: |
           tar xf engine.tar
           nproc; free -h; lscpu | head -20
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg time
+          scripts/apt.sh ffmpeg time
           cargo build --release -p panocraft-cli --no-default-features
       - name: Same tests as on Windows, with the Android engine
         run: |
@@ -405,6 +413,7 @@ jobs:
     needs: [plan, data, engine]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && fromJSON(needs.plan.outputs.run).emulated }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -482,6 +491,7 @@ jobs:
     needs: [plan, engine]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && fromJSON(needs.plan.outputs.run).apk }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -546,6 +556,7 @@ jobs:
     needs: [plan, data, engine, ui, core, irregular, app-e2e, windows, windows-engine, windows-app, arm, emulated, apk]
     if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !cancelled() && !contains(needs.*.result, 'failure') && needs.plan.result == 'success' }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write  # create the tag and the release
       actions: read
