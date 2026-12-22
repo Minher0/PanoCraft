@@ -53,11 +53,13 @@ struct Asset {
     browser_download_url: String,
 }
 
-/// The system's secure connections (SChannel on Windows): no bundled crypto
-/// library, except on Android, where native code cannot reach them.
+/// The system's secure connections (SChannel on Windows) and the authorities it
+/// trusts: those of an antivirus or of a company that looks into connections
+/// are among them. On Android, native code cannot reach them: ours are used.
 pub(crate) fn agent(whole: Option<Duration>) -> ureq::Agent {
-    let provider = if cfg!(target_os = "android") { ureq::tls::TlsProvider::Rustls } else { ureq::tls::TlsProvider::NativeTls };
-    let tls = ureq::tls::TlsConfig::builder().provider(provider).build();
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    let (provider, roots) = if cfg!(target_os = "android") { (TlsProvider::Rustls, RootCerts::WebPki) } else { (TlsProvider::NativeTls, RootCerts::PlatformVerifier) };
+    let tls = TlsConfig::builder().provider(provider).root_certs(roots).build();
     ureq::Agent::config_builder().tls_config(tls).user_agent("PanoCraft").timeout_connect(Some(Duration::from_secs(20))).timeout_global(whole).build().into()
 }
 

@@ -32,6 +32,13 @@ $b = $w.FindFirst('Descendants', (New-Object System.Windows.Automation.PropertyC
 if (-not $b) { 'non'; exit }
 $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); 'oui'`).endsWith("oui");
 
+/** What the window shows that looks like this. */
+const says = (pattern) =>
+  ps(`Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$a = [System.Windows.Automation.AutomationElement]
+$p = Get-Process panocraft -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1
+if ($p) { [Console]::OutputEncoding = [Text.Encoding]::UTF8; $a::FromHandle($p.MainWindowHandle).FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name } }`).split(/\r?\n/).map((l) => l.trim()).find((l) => pattern.test(l));
+
 const at = "http://127.0.0.1:8765";
 const name = "PanoCraft_9.9.9_x64-setup.exe";
 const file = readFileSync(setup);
@@ -41,6 +48,18 @@ const server = createServer((q, r) => r.end(q.url.endsWith(".exe") ? file : JSON
 try {
   const exe = ps("(Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PanoCraft').InstallLocation").replaceAll('"', "") + "\\panocraft.exe";
   console.log(exe);
+  // the real GitHub answers
+  spawn(exe, [], { detached: true, stdio: "ignore" }).unref();
+  let answer;
+  await until("GitHub repond", () => {
+    answer = says(/^\u00c0 jour$|est disponible$|40[39]|429/);
+    if (!answer) press("Rechercher une mise \u00e0 jour");
+    return answer;
+  }, 60);
+  console.log("     ", answer);
+  ps("Get-Process panocraft | Stop-Process");
+  await until("ferme", () => !pids().length, 20);
+  await sleep(3000);
   // what the former version left, that the new one removes
   const leftover = join(exe, "..", "DirectML.dll");
   writeFileSync(leftover, "x");

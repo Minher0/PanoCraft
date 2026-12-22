@@ -96,6 +96,14 @@ try {
   console.log("ecran", await page.evaluate(() => [innerWidth, innerHeight, devicePixelRatio, getComputedStyle(document.documentElement).getPropertyValue("--safe-top"), navigator.userAgent.match(/Chrome\/\d+/)?.[0]].join(" ")));
   check(!(await page.locator(".broken").count()), "moteur complet");
 
+  // the real GitHub answers (nothing newer than this version, or a newer one)
+  await page.waitForFunction(() => document.querySelector(".look") || document.querySelector(".update"), null, { timeout: 40000 });
+  if (await page.locator(".look").count()) await touch(page, ".look");
+  const answer = await page.waitForFunction(() => document.querySelector(".update h2, .which-one [role=alert]")?.textContent ?? document.querySelector(".which-one")?.textContent.match(/\u00c0 jour/)?.[0], null, { timeout: 40000 }).then((h) => h.jsonValue());
+  // (GitHub limits the questions from one address: it was reached all the same)
+  check(/\u00c0 jour|disponible|40[39]|429/.test(answer), `GitHub repond : ${answer}`);
+  if (await page.locator(".update").count()) await touch(page, '.update [aria-label="Plus tard"]');
+
   // files, as the picker leaves them
   const dir = `/data/data/${PKG}/cache/import/test`;
   sh(`mkdir -p ${dir}`);

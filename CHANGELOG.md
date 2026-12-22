@@ -6,6 +6,10 @@ Les changements à venir s'écrivent sous « Non publié » ; `scripts/bump-vers
 
 ## [Non publié]
 
+### Corrections
+
+- **Windows : la recherche de mises à jour fonctionne aussi derrière un antivirus ou un réseau d'entreprise** qui inspecte les connexions.
+
 ## [0.5.0] - 2026-12-22
 
 PanoCraft arrive sur Android, avec le même moteur que sur Windows, et propose lui-même ses mises à jour.
