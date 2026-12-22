@@ -65,13 +65,21 @@ async function find(pattern, tries = 10) {
   throw new Error(`rien a l'ecran comme ${pattern}`);
 }
 
+/** The page of the application now running (one that was closed stays listed). */
 async function attach() {
-  const [device] = await android.devices();
-  const view = await device.webView({ pkg: PKG }, { timeout: 60000 });
-  const page = await view.page();
-  page.setDefaultTimeout(60000);
-  page.on("pageerror", (e) => console.log("PAGE", e.message));
-  return page;
+  for (let i = 0; i < 40; i++) {
+    const pid = Number(sh(`pidof ${PKG} || true`).split(" ")[0]);
+    const [device] = await android.devices();
+    const view = pid && device?.webViews().find((v) => v.pid() === pid);
+    if (view) {
+      const page = await view.page();
+      page.setDefaultTimeout(60000);
+      page.on("pageerror", (e) => console.log("PAGE", e.message));
+      return page;
+    }
+    await sleep(1500);
+  }
+  throw new Error("l'application n'a pas de page");
 }
 
 let page;
@@ -255,7 +263,7 @@ try {
     let asked = 0;
     for (let i = 0; i < 40 && !version().includes("9.0.0"); i++) {
       await sleep(1500);
-      const label = [/^(settings|param\u00e8tres)$/i, /^allow from this source$/i, /^(update|install|mettre \u00e0 jour|installer)$/i].map((r) => [r, seen(r)]).find(([, p]) => p);
+      const label = [/^allow from this source$/i, /^(update|install)$/i, /^settings$/i].map((r) => [r, seen(r)]).find(([, p]) => p);
       if (!label) continue;
       shot(`17-android-${++asked}`);
       sh(`input tap ${label[1].join(" ")}`);
@@ -282,7 +290,7 @@ try {
   } catch {}
   try {
     shot("echec");
-    console.log(adb("logcat", "-d", "-t", "400").split("\n").filter((l) => /panocraft|Tauri|chromium|AndroidRuntime|libc|DEBUG/i.test(l)).slice(-60).join("\n"));
+    console.log(adb("logcat", "-d", "-t", "400").split("\n").filter((l) => /panocraft|Tauri|chromium|AndroidRuntime|libc|DEBUG/i.test(l) && !/AppsFilter/.test(l)).slice(-60).join("\n"));
   } catch {}
   process.exit(1);
 }
