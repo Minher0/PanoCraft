@@ -56,9 +56,11 @@ jobs:
       - run: |
           tar xf engine.tar
           nproc; free -h; lscpu | head -20
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg python3-numpy python3-pil time
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg time
+          # (older versions of Pillow leave the lens out of the test photos)
+          python3 -m venv py && py/bin/pip -q install numpy pillow
           cargo build --release -p panocraft-cli --no-default-features
-          python3 scripts/make_test_data.py testdata
+          py/bin/python scripts/make_test_data.py testdata
       - name: Same tests as on Windows, with the Android engine
         run: |
           export PANOCRAFT_ENGINE=$PWD/engine HUGIN_DATA=$PWD/engine/hugin/data
@@ -106,8 +108,9 @@ jobs:
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
-          sudo apt-get update >/dev/null; sudo apt-get install -y --no-install-recommends python3-numpy python3-pil ffmpeg >/dev/null
-          python3 scripts/make_test_data.py testdata
+          sudo apt-get update >/dev/null; sudo apt-get install -y --no-install-recommends ffmpeg >/dev/null
+          python3 -m venv py && py/bin/pip -q install numpy pillow
+          py/bin/python scripts/make_test_data.py testdata
           export PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$(ls -d $ANDROID_HOME/cmdline-tools/*/bin | tail -1):$PATH
           yes | sdkmanager --install emulator platform-tools "system-images;android-34;default;x86_64" >/dev/null
           echo no | avdmanager create avd -n essai -k "system-images;android-34;default;x86_64" -d pixel_6
