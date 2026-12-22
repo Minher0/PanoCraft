@@ -17,6 +17,18 @@ const check = (ok, what) => {
   if (!ok) throw new Error(what);
 };
 
+/** A real finger, where the element is on the screen. */
+async function touch(page, selector) {
+  const at = page.locator(selector).filter({ visible: true }).first();
+  await at.waitFor();
+  await at.scrollIntoViewIfNeeded();
+  await sleep(350);
+  const b = await at.boundingBox();
+  const d = await page.evaluate(() => devicePixelRatio);
+  sh(`input tap ${Math.round((b.x + b.width / 2) * d)} ${Math.round((b.y + b.height / 2) * d)}`);
+  await sleep(150);
+}
+
 async function attach() {
   const [device] = await android.devices();
   const view = await device.webView({ pkg: PKG }, { timeout: 60000 });
@@ -44,10 +56,10 @@ try {
   sh(`mkdir -p ${dir}`);
   for (const f of readdirSync(photos)) adb("push", join(photos, f), `${dir}/${f}`);
   sh(`chown -R $(stat -c %u:%g /data/data/${PKG}) /data/data/${PKG}/cache/import && restorecon -R /data/data/${PKG}/cache/import`);
-  await page.tap(".new");
+  await touch(page, ".new");
   await sleep(700);
   shot("2-nouveau");
-  await page.mouse.click(180, 60);
+  sh("input tap 400 300");
   await sleep(600);
   await page.evaluate((f) => window.__panocraftOpen(f), readdirSync(photos).map((f) => `${dir}/${f}`));
   await page.waitForSelector(".sources .go");
@@ -56,7 +68,7 @@ try {
 
   // long job, with another application in front
   const t0 = Date.now();
-  await page.tap(".go");
+  await touch(page, ".go");
   await page.waitForSelector(".card .what");
   await sleep(2500);
   shot("4-calcul");
@@ -85,20 +97,20 @@ try {
   const picture = () => page.evaluate(() => getComputedStyle(document.querySelector(".pano")).getPropertyValue("--img"));
   const before = await picture();
   const t1 = Date.now();
-  await page.tap('[role=radio]:has-text("Panini")');
+  await touch(page, '[role=radio]:has-text("Panini")');
   while ((await picture()) === before && Date.now() - t1 < 60000) await sleep(50);
   console.log(`projection changee en ${Date.now() - t1} ms`);
   await sleep(1500);
   shot("7-panini");
 
   // frame, export, gallery
-  await page.tap('[role=tab]:has-text("Recadrage")');
+  await touch(page, '[role=tab]:has-text("Recadrage")');
   await sleep(1200);
   shot("8-cadre");
-  await page.tap(".export");
+  await touch(page, ".export");
   await sleep(900);
   shot("9-export");
-  await page.tap(".bare .primary");
+  await touch(page, ".bare .primary");
   await page.waitForSelector(".done", { timeout: 300000 });
   await sleep(900);
   shot("10-exporte");
@@ -112,15 +124,15 @@ try {
   await sleep(1500);
   shot("11-bibliotheque");
   check(await page.evaluate(() => document.querySelector(".library img")?.naturalWidth > 100), "vignette du projet");
-  await page.tap(".library .open");
+  await touch(page, ".library .open");
   await page.waitForSelector(".editor .pano");
   await sleep(1500);
   check(!(await page.locator(".error").count()), "projet rouvert");
 
   // filling by the AI model (200 MB the first time)
   if (process.env.AI) {
-    await page.tap('[role=tab]:has-text("Recadrage")');
-    await page.tap('[role=radio]:has-text("Tout le contenu")');
+    await touch(page, '[role=tab]:has-text("Recadrage")');
+    await touch(page, '[role=radio]:has-text("Tout le contenu")');
     const t2 = Date.now();
     await page.waitForSelector("img.fill", { timeout: 900000 });
     console.log(`rempli en ${Math.round((Date.now() - t2) / 1000)} s :`, await page.locator(".facts").innerText());
