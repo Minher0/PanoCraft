@@ -22,7 +22,10 @@ jobs:
       - name: Install Hugin, enblend, ffmpeg
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends hugin-tools enblend ffmpeg python3-numpy python3-pil
+          sudo apt-get install -y --no-install-recommends hugin-tools enblend ffmpeg
+          # (the Pillow of Ubuntu leaves the lens out of the test photos)
+          python3 -m venv py && py/bin/pip -q install numpy pillow
+          echo "$PWD/py/bin" >> "$GITHUB_PATH"
       - name: Unit tests
         run: cargo test -p panocore --no-default-features
       - name: Generate synthetic test data
@@ -33,6 +36,8 @@ jobs:
         run: target/release/panocraft-cli stitch testdata/photos/*.jpg -o out/photos.jpg --fill fast
       - name: Stitch 360° sphere
         run: target/release/panocraft-cli stitch testdata/sphere/*.jpg -o out/sphere.jpg --crop all --scale 0.5
+      - name: The sphere is whole
+        run: python3 scripts/check_sphere.py out/sphere.jpg
       - name: Stitch video pan
         run: target/release/panocraft-cli stitch testdata/video/pan.mp4 -o out/pan.jpg
       - name: Stitch 360° video loop
