@@ -1,0 +1,1194 @@
+//! Makes the pictures agree with each other, pixel for pixel.
+//!
+//! Hugin places the pictures from a few dozen matches and one distortion
+//! coefficient. On real videos the pictures then still disagree by ten pixels
+//! and more where they overlap: roads break, trees double. Three causes, dealt
+//! with in this order on thousands of measures spread over all the overlaps:
+//!
+//! * the lens: all its coefficients are fitted (angle, a, b, c, centre);
+//! * the sensor: it reads the picture line after line, so a camera that turns
+//!   (100° a second, for a drone) leans the picture. The speed is known from
+//!   the tracking; the time a picture takes to be read is fitted;
+//! * the place: hand or drone, a camera moves while it turns, and what is near
+//!   shifts against what is far. No orientation explains that: each picture is
+//!   given a smooth elastic correction, as small as possible, shared between
+//!   the pictures that disagree.
+//!
+//! The pictures are resampled once, with all of it; the rest of the chain
+//! (preview, export, Hugin project) works as before on straight pictures.
+
+use crate::job::JobCtx;
+use crate::pto::Pto;
+use crate::rot::{self, M3, V3};
+use anyhow::{Context, Result};
+use image::GenericImageView;
+use rayon::prelude::*;
+use rustfft::num_complex::Complex32;
+use rustfft::{Fft, FftPlanner};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// What is known of a video beyond its pictures.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Turning {
+    /// Speed of rotation of the camera at each picture, in its own axes, rad/s.
+    pub speed: Vec<V3>,
+    /// The sensor's lines are the columns of the picture (phone held upright).
+    pub sideways: bool,
+}
+
+/// What was done, for the log.
+#[derive(Debug, Clone, Default)]
+pub struct Report {
+    /// Disagreement between pictures (median, 90th percentile), in pixels of
+    /// the original pictures: as Hugin left them, after the fit, at the end.
+    pub before: (f64, f64),
+    pub fitted: (f64, f64),
+    pub after: (f64, f64),
+    pub readout_ms: f64,
+    /// Pictures written again.
+    pub changed: usize,
+}
+
+// ---------------------------------------------------------------------------
+// camera
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Lens {
+    fisheye: bool,
+    w: f64,
+    h: f64,
+    /// Horizontal field of view (degrees), then Hugin's a, b, c, d, e.
+    p: [f64; 6],
+}
+
+impl Lens {
+    fn focal(&self) -> f64 {
+        let half = self.p[0].to_radians() / 2.0;
+        self.w / 2.0 / if self.fisheye { half } else { half.tan() }
+    }
+
+    fn stretch(&self, r: f64) -> f64 {
+        let [_, a, b, c, ..] = self.p;
+        ((a * r + b) * r + c) * r + 1.0 - a - b - c
+    }
+
+    /// Position in the picture (pixel `i` spans `[i, i+1)`) of a direction of
+    /// the camera (x right, y down, z forward).
+    fn project(&self, v: V3) -> Option<[f64; 2]> {
+        let f = self.focal();
+        let (x, y) = if self.fisheye {
+            let rho = v[0].hypot(v[1]);
+            let th = rho.atan2(v[2]);
+            if th > 1.8 {
+                return None;
+            }
+            let k = if rho > 1e-12 { f * th / rho } else { 0.0 };
+            (v[0] * k, v[1] * k)
+        } else {
+            if v[2] < 0.05 * rot::norm(v) {
+                return None;
+            }
+            (f * v[0] / v[2], f * v[1] / v[2])
+        };
+        let s = self.stretch(x.hypot(y) / (self.w.min(self.h) / 2.0));
+        Some([x * s + self.w / 2.0 + self.p[4], y * s + self.h / 2.0 + self.p[5]])
+    }
+
+    fn unproject(&self, q: [f64; 2]) -> V3 {
+        let unit = self.w.min(self.h) / 2.0;
+        let (x, y) = (q[0] - self.w / 2.0 - self.p[4], q[1] - self.h / 2.0 - self.p[5]);
+        let seen = x.hypot(y) / unit;
+        let mut r = seen;
+        for _ in 0..6 {
+            let e = r * self.stretch(r) - seen;
+            let [_, a, b, c, ..] = self.p;
+            let slope = ((4.0 * a * r + 3.0 * b) * r + 2.0 * c) * r + 1.0 - a - b - c;
+            r -= e / slope.max(0.2);
+        }
+        let s = self.stretch(r).max(0.2);
+        let (x, y) = (x / s, y / s);
+        let f = self.focal();
+        if self.fisheye {
+            let rho = x.hypot(y);
+            if rho < 1e-12 {
+                return [0.0, 0.0, 1.0];
+            }
+            let th = rho / f;
+            [x / rho * th.sin(), y / rho * th.sin(), th.cos()]
+        } else {
+            rot::normalize([x / f, y / f, 1.0])
+        }
+    }
+}
+
+/// Smooth displacement of a picture, known at the nodes of a grid.
+#[derive(Debug, Clone)]
+struct Mesh {
+    nx: usize,
+    ny: usize,
+    /// Pixels between nodes.
+    sx: f64,
+    sy: f64,
+    d: Vec<[f64; 2]>,
+}
+
+impl Mesh {
+    fn new(w: f64, h: f64) -> Mesh {
+        // square cells, 20 along the longest side
+        let cell = w.max(h) / 20.0;
+        let (nx, ny) = ((w / cell).round().max(1.0) as usize + 1, (h / cell).round().max(1.0) as usize + 1);
+        Mesh { nx, ny, sx: w / (nx - 1) as f64, sy: h / (ny - 1) as f64, d: vec![[0.0; 2]; nx * ny] }
+    }
+
+    /// The four nodes around a position, with their weights.
+    fn around(&self, q: [f64; 2]) -> [(usize, f64); 4] {
+        let (u, v) = ((q[0] / self.sx).clamp(0.0, (self.nx - 1) as f64), (q[1] / self.sy).clamp(0.0, (self.ny - 1) as f64));
+        let (i, j) = ((u as usize).min(self.nx.max(2) - 2), (v as usize).min(self.ny.max(2) - 2));
+        let (a, b) = (u - i as f64, v - j as f64);
+        let k = j * self.nx + i;
+        [(k, (1.0 - a) * (1.0 - b)), (k + 1, a * (1.0 - b)), (k + self.nx, (1.0 - a) * b), (k + self.nx + 1, a * b)]
+    }
+
+    fn at(&self, q: [f64; 2]) -> [f64; 2] {
+        let mut o = [0.0; 2];
+        for (k, w) in self.around(q) {
+            o[0] += w * self.d[k][0];
+            o[1] += w * self.d[k][1];
+        }
+        o
+    }
+}
+
+#[derive(Clone)]
+struct Model {
+    lenses: Vec<Lens>,
+    /// Which lens took each picture.
+    lens: Vec<usize>,
+    /// World to camera, at the middle of the picture.
+    cams: Vec<M3>,
+    speed: Vec<V3>,
+    sideways: bool,
+    /// Seconds from the first line to the last one.
+    readout: f64,
+    mesh: Vec<Mesh>,
+}
+
+impl Model {
+    /// When, from the middle of the picture, that position was read.
+    fn when(&self, i: usize, q: [f64; 2]) -> f64 {
+        let l = &self.lenses[self.lens[i]];
+        let part = if self.sideways { q[0] / l.w } else { q[1] / l.h };
+        (part.clamp(0.0, 1.0) - 0.5) * self.readout
+    }
+
+    /// Direction seen by the camera as it is `t` seconds later.
+    fn later(&self, i: usize, v: V3, t: f64) -> V3 {
+        let w = self.speed[i];
+        let d = rot::scale(rot::cross(w, v), t);
+        rot::add(v, rot::add(d, rot::scale(rot::cross(w, d), t / 2.0)))
+    }
+
+    /// Where a direction of the camera (at mid-time) falls, without the mesh.
+    fn from_camera(&self, i: usize, v: V3) -> Option<[f64; 2]> {
+        let l = &self.lenses[self.lens[i]];
+        let mut q = l.project(v)?;
+        if self.readout != 0.0 && self.speed[i] != [0.0; 3] {
+            for _ in 0..2 {
+                q = l.project(self.later(i, v, self.when(i, q)))?;
+            }
+        }
+        Some(q)
+    }
+
+    fn project(&self, i: usize, dir: V3) -> Option<[f64; 2]> {
+        let q = self.from_camera(i, rot::apply(&self.cams[i], dir))?;
+        let d = self.mesh[i].at(q);
+        Some([q[0] + d[0], q[1] + d[1]])
+    }
+
+    /// World direction of a position, without the mesh.
+    fn unproject(&self, i: usize, q: [f64; 2]) -> V3 {
+        let mut v = self.lenses[self.lens[i]].unproject(q);
+        if self.readout != 0.0 {
+            v = self.later(i, v, -self.when(i, q));
+        }
+        rot::normalize(rot::apply(&rot::transpose(&self.cams[i]), v))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// measures
+
+/// Grey picture, reduced.
+struct Grey {
+    w: usize,
+    h: usize,
+    /// Its size divided by that of the original.
+    s: f64,
+    px: Vec<u8>,
+}
+
+impl Grey {
+    fn half(&self) -> Grey {
+        let (w, h) = ((self.w / 2).max(1), (self.h / 2).max(1));
+        let px = (0..w * h)
+            .map(|k| {
+                let (x, y) = ((k % w) * 2, (k / w) * 2);
+                let at = |x: usize, y: usize| self.px[y.min(self.h - 1) * self.w + x.min(self.w - 1)] as u32;
+                ((at(x, y) + at(x + 1, y) + at(x, y + 1) + at(x + 1, y + 1) + 2) / 4) as u8
+            })
+            .collect();
+        Grey { w, h, s: self.s / 2.0, px }
+    }
+
+    /// Value at a position of the original picture.
+    fn at(&self, q: [f64; 2]) -> Option<f32> {
+        let (x, y) = (q[0] * self.s - 0.5, q[1] * self.s - 0.5);
+        if !(x >= 1.0 && y >= 1.0 && x < (self.w - 2) as f64 && y < (self.h - 2) as f64) {
+            return None;
+        }
+        let (i, j) = (x as usize, y as usize);
+        let (a, b) = ((x - i as f64) as f32, (y - j as f64) as f32);
+        let k = j * self.w + i;
+        let p = |k: usize| self.px[k] as f32;
+        Some((p(k) * (1.0 - a) + p(k + 1) * a) * (1.0 - b) + (p(k + self.w) * (1.0 - a) + p(k + self.w + 1) * a) * b)
+    }
+}
+
+/// Side of the patches compared, pixels.
+const PATCH: usize = 64;
+
+struct Matcher {
+    window: Vec<f32>,
+    forward: Arc<dyn Fft<f32>>,
+    back: Arc<dyn Fft<f32>>,
+}
+
+impl Matcher {
+    fn new() -> Matcher {
+        let mut p = FftPlanner::new();
+        let hann = |i: usize| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * (i as f32 + 0.5) / PATCH as f32).cos();
+        let window = (0..PATCH * PATCH).map(|k| hann(k % PATCH) * hann(k / PATCH)).collect();
+        Matcher { window, forward: p.plan_fft_forward(PATCH), back: p.plan_fft_inverse(PATCH) }
+    }
+
+    fn transform(f: &Arc<dyn Fft<f32>>, buf: &mut [Complex32]) {
+        for _ in 0..2 {
+            f.process(buf);
+            for y in 0..PATCH {
+                for x in y + 1..PATCH {
+                    buf.swap(y * PATCH + x, x * PATCH + y);
+                }
+            }
+        }
+    }
+
+    /// Spectrum of a patch; None when there is nothing to see in it.
+    fn spectrum(&self, g: &[f32]) -> Option<Vec<Complex32>> {
+        let mean = g.iter().sum::<f32>() / g.len() as f32;
+        let mut b: Vec<Complex32> = g.iter().zip(&self.window).map(|(v, w)| Complex32::new((v - mean) * w, 0.0)).collect();
+        let power = b.iter().map(|c| c.re * c.re).sum::<f32>() / g.len() as f32;
+        if power < 1.0 {
+            return None;
+        }
+        Self::transform(&self.forward, &mut b);
+        // the mean, and slopes of light, say nothing of the place
+        b[0] = Complex32::default();
+        Some(b)
+    }
+
+    /// How far (pixels) what `a` shows is in `b`, and how sure that is (0 to 1).
+    fn shift(&self, a: &[Complex32], b: &[Complex32]) -> Option<([f64; 2], f32)> {
+        // between a plain correlation and one of the phases alone: sharp, and
+        // not at the mercy of the noise
+        let mut whole = 0f32;
+        let mut c: Vec<Complex32> = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| {
+                let v = x.conj() * y;
+                let m = v.norm();
+                if m < 1e-6 {
+                    return Complex32::default();
+                }
+                let k = m.sqrt();
+                whole += k;
+                v / k
+            })
+            .collect();
+        Self::transform(&self.back, &mut c);
+        const N: isize = PATCH as isize;
+        let at = |x: isize, y: isize| c[(y.rem_euclid(N) * N + x.rem_euclid(N)) as usize].re;
+        let k = (0..c.len()).max_by(|&i, &j| c[i].re.total_cmp(&c[j].re))?;
+        let (px, py) = ((k % PATCH) as isize, (k / PATCH) as isize);
+        let top = at(px, py);
+        // another place nearly as good: a repeated pattern
+        let mut second = 0f32;
+        for (j, v) in c.iter().enumerate() {
+            let far = |p: isize, q: isize| (p - q + N / 2).rem_euclid(N) - N / 2;
+            if v.re > second && (far((j % PATCH) as isize, px).abs() > 3 || far((j / PATCH) as isize, py).abs() > 3) {
+                second = v.re;
+            }
+        }
+        if second > 0.75 * top {
+            return None;
+        }
+        let peak = |l: f32, m: f32, r: f32| {
+            let d = l - 2.0 * m + r;
+            if d < -1e-9 { (0.5 * (l - r) / d).clamp(-0.5, 0.5) } else { 0.0 }
+        };
+        let x = px as f64 + peak(at(px - 1, py), top, at(px + 1, py)) as f64;
+        let y = py as f64 + peak(at(px, py - 1), top, at(px, py + 1)) as f64;
+        let wrap = |v: f64| if v > PATCH as f64 / 2.0 { v - PATCH as f64 } else { v };
+        Some(([wrap(x), wrap(y)], top / whole.max(1e-6)))
+    }
+}
+
+/// The same thing seen by two pictures.
+#[derive(Clone, Copy)]
+struct Obs {
+    a: usize,
+    b: usize,
+    /// Where it is in each (original pixels).
+    pa: [f64; 2],
+    pb: [f64; 2],
+    dir: V3,
+    /// Disagreement at the time of the measure, original pixels.
+    off: f64,
+}
+
+/// Two axes across a direction.
+fn across(d: V3) -> (V3, V3) {
+    let up = if d[2].abs() < 0.9 { rot::UP } else { [1.0, 0.0, 0.0] };
+    let r = rot::normalize(rot::cross(d, up));
+    (r, rot::cross(d, r))
+}
+
+/// Compares the pictures wherever two of them show the same direction, on
+/// points about `step` radians apart. `scale`: pixels of the patches per radian.
+fn measure(model: &Model, grey: &[Grey], used: &[usize], step: f64, scale: f64, turn: f64, full: f64, ctx: &JobCtx) -> Vec<Obs> {
+    let count = ((4.0 * std::f64::consts::PI / (step * step)) as usize).clamp(500, 60_000);
+    let matcher = Matcher::new();
+    let forward: Vec<V3> = model.cams.iter().map(rot::forward).collect();
+    let corner: Vec<f64> = (0..model.cams.len())
+        .map(|i| {
+            let l = &model.lenses[model.lens[i]];
+            [[0.0, 0.0], [l.w, 0.0], [0.0, l.h], [l.w, l.h]].iter().map(|c| l.unproject(*c)[2]).fold(1.0, f64::min)
+        })
+        .collect();
+    (0..count)
+        .into_par_iter()
+        .flat_map_iter(|k| {
+            let mut out = Vec::new();
+            if ctx.is_cancelled() {
+                return out;
+            }
+            // evenly over the sphere (golden spiral)
+            let z = 1.0 - 2.0 * (k as f64 + 0.5) / count as f64;
+            let t = k as f64 * 2.399_963_229_728_653 + turn;
+            let r = (1.0 - z * z).sqrt();
+            let dir = [r * t.cos(), r * t.sin(), z];
+            let mut seen: Vec<(f64, usize)> = used.iter().copied().filter_map(|i| { let c = rot::dot(dir, forward[i]); (c > corner[i] - 1e-6).then_some((-c, i)) }).collect();
+            if seen.len() < 2 {
+                return out;
+            }
+            // those that show it nearest to their centre are the ones shown
+            seen.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let (right, down) = across(dir);
+            let half = PATCH as f64 / 2.0 - 0.5;
+            let mut patches: Vec<(usize, Vec<Complex32>)> = Vec::new();
+            'pictures: for (_, i) in seen {
+                if patches.len() == 6 {
+                    break;
+                }
+                // the projection is smooth: exact every 8 pixels, straight between
+                const STEP: usize = 9;
+                const NODES: usize = (PATCH - 1) / STEP + 1;
+                let mut nodes = [[[0.0; 2]; NODES]; NODES];
+                for (b, row) in nodes.iter_mut().enumerate() {
+                    for (a, n) in row.iter_mut().enumerate() {
+                        let (u, v) = (((a * STEP) as f64 - half) / scale, ((b * STEP) as f64 - half) / scale);
+                        let Some(q) = model.project(i, rot::add(dir, rot::add(rot::scale(right, u), rot::scale(down, v)))) else { continue 'pictures };
+                        *n = q;
+                    }
+                }
+                let mut g = Vec::with_capacity(PATCH * PATCH);
+                for y in 0..PATCH {
+                    let (j, b) = ((y / STEP).min(NODES - 2), y as f64 / STEP as f64);
+                    let b = b - j as f64;
+                    for x in 0..PATCH {
+                        let (m, a) = ((x / STEP).min(NODES - 2), x as f64 / STEP as f64);
+                        let a = a - m as f64;
+                        let mix = |c: usize| (nodes[j][m][c] * (1.0 - a) + nodes[j][m + 1][c] * a) * (1.0 - b) + (nodes[j + 1][m][c] * (1.0 - a) + nodes[j + 1][m + 1][c] * a) * b;
+                        let Some(v) = grey[i].at([mix(0), mix(1)]) else { continue 'pictures };
+                        g.push(v);
+                    }
+                }
+                if let Some(s) = matcher.spectrum(&g) {
+                    patches.push((i, s));
+                }
+            }
+            for x in 0..patches.len() {
+                for y in x + 1..patches.len() {
+                    let ((a, sa), (b, sb)) = (&patches[x], &patches[y]);
+                    let Some((d, sure)) = matcher.shift(sa, sb) else { continue };
+                    if sure < 0.22 || d[0].hypot(d[1]) > PATCH as f64 * 0.36 {
+                        continue;
+                    }
+                    let to = rot::add(dir, rot::add(rot::scale(right, d[0] / scale), rot::scale(down, d[1] / scale)));
+                    let (Some(pa), Some(pb)) = (model.project(*a, dir), model.project(*b, to)) else { continue };
+                    out.push(Obs { a: *a, b: *b, pa, pb, dir, off: d[0].hypot(d[1]) / scale * full });
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+/// Leaves out the measures their neighbours contradict (repeated patterns,
+/// things that move): between two pictures the disagreement is smooth.
+fn consistent(obs: Vec<Obs>, model: &Model, full: f64) -> Vec<Obs> {
+    let mut pairs: std::collections::HashMap<(usize, usize), Vec<usize>> = Default::default();
+    for (k, o) in obs.iter().enumerate() {
+        pairs.entry((o.a.min(o.b), o.a.max(o.b))).or_default().push(k);
+    }
+    // disagreement as a vector, always from the first picture to the second
+    let gap: Vec<V3> = obs
+        .iter()
+        .map(|o| {
+            let d = rot::scale(rot::sub(model.unproject(o.a, o.pa), model.unproject(o.b, o.pb)), full);
+            if o.a < o.b { d } else { rot::scale(d, -1.0) }
+        })
+        .collect();
+    let keep: Vec<bool> = (0..obs.len())
+        .into_par_iter()
+        .map(|k| {
+            let o = &obs[k];
+            let mates = &pairs[&(o.a.min(o.b), o.a.max(o.b))];
+            let mut near: Vec<(f64, usize)> = mates.iter().filter(|&&j| j != k).map(|&j| (-rot::dot(o.dir, obs[j].dir), j)).collect();
+            if near.len() < 3 {
+                return false;
+            }
+            near.sort_by(|a, b| a.0.total_cmp(&b.0));
+            near.truncate(8);
+            let mut mid = [0.0; 3];
+            for (c, m) in mid.iter_mut().enumerate() {
+                let mut v: Vec<f64> = near.iter().map(|n| gap[n.1][c]).collect();
+                v.sort_by(f64::total_cmp);
+                *m = v[v.len() / 2];
+            }
+            let mut spread: Vec<f64> = near.iter().map(|n| rot::norm(rot::sub(gap[n.1], mid))).collect();
+            spread.sort_by(f64::total_cmp);
+            rot::norm(rot::sub(gap[k], mid)) < (3.0 * spread[spread.len() / 2]).clamp(2.5, 14.0)
+        })
+        .collect();
+    obs.into_iter().zip(keep).filter(|o| o.1).map(|o| o.0).collect()
+}
+
+fn quantiles(obs: &[Obs]) -> (f64, f64) {
+    let mut v: Vec<f64> = obs.iter().map(|o| o.off).collect();
+    if v.is_empty() {
+        return (0.0, 0.0);
+    }
+    v.sort_by(f64::total_cmp);
+    (v[v.len() / 2], v[v.len() * 9 / 10])
+}
+
+// ---------------------------------------------------------------------------
+// lens, sensor and orientations
+
+/// Numbers fitted for each lens, and how far each may go without strong reasons.
+const LENS: usize = 6;
+fn lens_slack(l: &Lens) -> [f64; LENS] {
+    [0.04 * l.p[0], 0.06, 0.12, 0.12, 0.01 * l.w, 0.01 * l.h]
+}
+
+/// Fits everything but the meshes to the measures (Levenberg–Marquardt, robust).
+fn fit(model: &mut Model, obs: &[Obs], used: &[usize], with_lens: bool, with_readout: bool, full: f64) {
+    let (nl, nc) = (model.lenses.len(), used.len());
+    let n = nl * LENS + 1 + 3 * nc;
+    let slot: Vec<Option<usize>> = (0..model.cams.len()).map(|i| used.iter().position(|&u| u == i)).collect();
+    let start = model.clone();
+    // small moves, in units that make them comparable (about a pixel each)
+    let unit = |m: &Model, k: usize| -> f64 {
+        if k < nl * LENS {
+            let l = &m.lenses[k / LENS];
+            [0.01, 1e-3, 1e-3, 1e-3, 0.5, 0.5][k % LENS] * if k % LENS == 0 { l.p[0] / 60.0 } else { 1.0 }
+        } else if k == nl * LENS {
+            5e-4
+        } else {
+            1.0 / full
+        }
+    };
+    let moved = |m: &Model, i: usize, k: usize, by: f64| -> Model {
+        let mut o = Model { lenses: m.lenses.clone(), lens: m.lens.clone(), cams: vec![], speed: vec![], sideways: m.sideways, readout: m.readout, mesh: vec![] };
+        let _ = i;
+        if k < nl * LENS {
+            o.lenses[k / LENS].p[k % LENS] += by;
+        } else if k == nl * LENS {
+            o.readout += by;
+        }
+        o
+    };
+    // direction of a position under changed lens or readout, camera `i`
+    let ray = |base: &Model, m: &Model, i: usize, q: [f64; 2]| -> V3 {
+        let mut v = m.lenses[m.lens[i]].unproject(q);
+        if m.readout != 0.0 {
+            v = base.later(i, v, -m.when(i, q));
+        }
+        rot::normalize(rot::apply(&rot::transpose(&base.cams[i]), v))
+    };
+    let error = |m: &Model, o: &Obs| -> f64 { full * rot::norm(rot::sub(m.unproject(o.a, o.pa), m.unproject(o.b, o.pb))) };
+    let cost = |m: &Model, s: f64| -> f64 {
+        let data: f64 = obs.par_iter().map(|o| (1.0 + (error(m, o) / s).powi(2)).ln() * s * s).sum();
+        data + prior(m, &start, used, full, with_readout)
+    };
+    let mut damping = 1e-3;
+    let mut errors: Vec<f64> = obs.par_iter().map(|o| error(model, o)).collect();
+    for round in 0..14 {
+        let mut e = errors.clone();
+        e.sort_by(f64::total_cmp);
+        let s = (1.5 * e[e.len() / 2]).max(1.0);
+        // the changed models, once for all the measures
+        let shared: Vec<(usize, Model, f64)> = (0..nl * LENS + 1)
+            .filter(|&k| if k == nl * LENS { with_readout } else { with_lens })
+            .map(|k| (k, moved(model, 0, k, unit(model, k)), unit(model, k)))
+            .collect();
+        let zero = || (vec![0f64; n * n], vec![0f64; n]);
+        let (mut h, mut g) = obs
+            .par_chunks(400)
+            .fold(zero, |(mut h, mut g), part| {
+                for o in part {
+                    let (da, db) = (model.unproject(o.a, o.pa), model.unproject(o.b, o.pb));
+                    let (e1, e2) = across(rot::normalize(rot::add(da, db)));
+                    let on = |v: V3| [full * rot::dot(v, e1), full * rot::dot(v, e2)];
+                    let r = on(rot::sub(da, db));
+                    let w = 1.0 / (1.0 + (r[0] * r[0] + r[1] * r[1]) / (s * s));
+                    let mut j: Vec<(usize, [f64; 2])> = Vec::with_capacity(20);
+                    for (k, m, u) in &shared {
+                        if *k < nl * LENS && model.lens[o.a] != k / LENS && model.lens[o.b] != k / LENS {
+                            continue;
+                        }
+                        let q = on(rot::sub(rot::sub(ray(model, m, o.a, o.pa), da), rot::sub(ray(model, m, o.b, o.pb), db)));
+                        j.push((*k, [q[0] / u, q[1] / u]));
+                    }
+                    for (i, d, sign) in [(o.a, da, 1.0), (o.b, db, -1.0)] {
+                        let Some(c) = slot[i] else { continue };
+                        for axis in 0..3 {
+                            // turning the world by a little about each axis
+                            let mut t = [0.0; 3];
+                            t[axis] = 1.0;
+                            let q = on(rot::cross(t, d));
+                            j.push((nl * LENS + 1 + 3 * c + axis, [sign * q[0], sign * q[1]]));
+                        }
+                    }
+                    for (x, (kx, jx)) in j.iter().enumerate() {
+                        g[*kx] -= w * (jx[0] * r[0] + jx[1] * r[1]);
+                        for (ky, jy) in &j[x..] {
+                            let v = w * (jx[0] * jy[0] + jx[1] * jy[1]);
+                            h[kx * n + ky] += v;
+                            if kx != ky {
+                                h[ky * n + kx] += v;
+                            }
+                        }
+                    }
+                }
+                (h, g)
+            })
+            .reduce(zero, |(mut h, mut g), (h2, g2)| {
+                h.iter_mut().zip(h2).for_each(|(a, b)| *a += b);
+                g.iter_mut().zip(g2).for_each(|(a, b)| *a += b);
+                (h, g)
+            });
+        // what is known beforehand
+        for k in 0..n {
+            let (weight, off) = if k < nl * LENS {
+                let sl = lens_slack(&start.lenses[k / LENS])[k % LENS];
+                let w = LENS_WEIGHT / (sl * sl);
+                (w, model.lenses[k / LENS].p[k % LENS] - start.lenses[k / LENS].p[k % LENS])
+            } else if k == nl * LENS {
+                (LENS_WEIGHT / (0.03 * 0.03), model.readout)
+            } else {
+                // the first picture stays; the others are only held for want of measures
+                (if k < nl * LENS + 4 { full * full * 10.0 } else { full * full * 1e-6 }, 0.0)
+            };
+            h[k * n + k] += weight;
+            g[k] -= weight * off;
+        }
+        let was = cost(model, s);
+        let mut better = false;
+        for _ in 0..6 {
+            let mut a = h.clone();
+            for k in 0..n {
+                a[k * n + k] *= 1.0 + damping;
+                a[k * n + k] += 1e-12;
+            }
+            let Some(x) = cholesky(&mut a, &g, n) else {
+                damping *= 10.0;
+                continue;
+            };
+            let mut next = model.clone();
+            for l in 0..nl {
+                for k in 0..LENS {
+                    if with_lens {
+                        next.lenses[l].p[k] += x[l * LENS + k];
+                    }
+                }
+            }
+            if with_readout {
+                next.readout = (next.readout + x[nl * LENS]).clamp(-0.04, 0.04);
+            }
+            for (c, &i) in used.iter().enumerate() {
+                let t = &x[nl * LENS + 1 + 3 * c..];
+                // the world turns by t for this camera
+                next.cams[i] = rot::orthonormalize(&rot::mul(&next.cams[i], &rot::exp([-t[0], -t[1], -t[2]])));
+            }
+            if next.lenses.iter().all(sane) && cost(&next, s) < was {
+                *model = next;
+                damping = (damping * 0.2).max(1e-9);
+                better = true;
+                break;
+            }
+            damping *= 8.0;
+        }
+        let after: Vec<f64> = obs.par_iter().map(|o| error(model, o)).collect();
+        let change = after.iter().zip(&errors).map(|(a, b)| (a - b).abs()).sum::<f64>() / after.len().max(1) as f64;
+        errors = after;
+        if !better || (round > 2 && change < 0.004) {
+            break;
+        }
+    }
+}
+
+/// How many measures the usual values are worth.
+const LENS_WEIGHT: f64 = 25.0;
+
+fn prior(m: &Model, start: &Model, _used: &[usize], _full: f64, with_readout: bool) -> f64 {
+    let mut c = 0.0;
+    for (l, s) in m.lenses.iter().zip(&start.lenses) {
+        for (k, sl) in lens_slack(s).iter().enumerate() {
+            c += LENS_WEIGHT * ((l.p[k] - s.p[k]) / sl).powi(2);
+        }
+    }
+    if with_readout {
+        c += LENS_WEIGHT * (m.readout / 0.03).powi(2);
+    }
+    c
+}
+
+/// A lens whose picture does not fold over itself.
+fn sane(l: &Lens) -> bool {
+    let [v, a, b, c, d, e] = l.p;
+    let far = l.w.hypot(l.h) / l.w.min(l.h) * 1.05;
+    v > 1.0
+        && v < if l.fisheye { 260.0 } else { 160.0 }
+        && d.abs() < 0.1 * l.w
+        && e.abs() < 0.1 * l.h
+        && (0..=20).all(|k| {
+            let r = far * k as f64 / 20.0;
+            (((4.0 * a * r + 3.0 * b) * r + 2.0 * c) * r + 1.0 - a - b - c) > 0.35
+        })
+}
+
+/// Solves `a x = b`, `a` symmetric positive (destroyed).
+fn cholesky(a: &mut [f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
+    for j in 0..n {
+        for k in 0..j {
+            let f = a[j * n + k];
+            if f != 0.0 {
+                for i in j..n {
+                    a[i * n + j] -= a[i * n + k] * f;
+                }
+            }
+        }
+        let d = a[j * n + j];
+        if !(d > 0.0) {
+            return None;
+        }
+        let d = d.sqrt();
+        for i in j..n {
+            a[i * n + j] /= d;
+        }
+    }
+    let mut x = b.to_vec();
+    for i in 0..n {
+        for k in 0..i {
+            x[i] -= a[i * n + k] * x[k];
+        }
+        x[i] /= a[i * n + i];
+    }
+    for i in (0..n).rev() {
+        for k in i + 1..n {
+            x[i] -= a[k * n + i] * x[k];
+        }
+        x[i] /= a[i * n + i];
+    }
+    x.iter().all(|v| v.is_finite()).then_some(x)
+}
+
+// ---------------------------------------------------------------------------
+// elastic correction
+
+/// Finds the smoothest displacements that make the pictures agree. They share
+/// the effort: each moves about half of the way.
+fn elastic(model: &mut Model, obs: &[Obs], full: f64) {
+    let mut first = vec![0usize; model.mesh.len() + 1];
+    for (i, m) in model.mesh.iter().enumerate() {
+        first[i + 1] = first[i] + m.d.len();
+    }
+    let n = first[model.mesh.len()];
+    // each measure: two equations on the four nodes around it in both pictures
+    struct Row {
+        a: [(usize, f64); 4],
+        b: [(usize, f64); 4],
+        ja: [[f64; 2]; 2],
+        jb: [[f64; 2]; 2],
+        r: [f64; 2],
+        w: f64,
+    }
+    let mut rows: Vec<Row> = obs
+        .par_iter()
+        .map(|o| {
+            let (da, db) = (model.unproject(o.a, o.pa), model.unproject(o.b, o.pb));
+            let (e1, e2) = across(rot::normalize(rot::add(da, db)));
+            let on = |v: V3| [full * rot::dot(v, e1), full * rot::dot(v, e2)];
+            let slope = |i: usize, p: [f64; 2]| {
+                let x = on(rot::sub(model.unproject(i, [p[0] + 0.5, p[1]]), model.unproject(i, [p[0] - 0.5, p[1]])));
+                let y = on(rot::sub(model.unproject(i, [p[0], p[1] + 0.5]), model.unproject(i, [p[0], p[1] - 0.5])));
+                [[x[0], y[0]], [x[1], y[1]]]
+            };
+            let place = |i: usize, p: [f64; 2]| model.mesh[i].around(p).map(|(k, w)| (first[i] + k, w));
+            Row { a: place(o.a, o.pa), b: place(o.b, o.pb), ja: slope(o.a, o.pa), jb: slope(o.b, o.pb), r: on(rot::sub(da, db)), w: 1.0 }
+        })
+        .collect();
+    let shape: Vec<(usize, usize, usize)> = model.mesh.iter().enumerate().map(|(i, m)| (first[i], m.nx, m.ny)).collect();
+    let mut x = vec![[0f64; 2]; n];
+    let left = |row: &Row, x: &[[f64; 2]]| -> [f64; 2] {
+        // r − Ja·δa + Jb·δb
+        let mix = |p: &[(usize, f64); 4]| p.iter().fold([0.0; 2], |s, (k, w)| [s[0] + w * x[*k][0], s[1] + w * x[*k][1]]);
+        let (u, v) = (mix(&row.a), mix(&row.b));
+        [0, 1].map(|c| row.r[c] - row.ja[c][0] * u[0] - row.ja[c][1] * u[1] + row.jb[c][0] * v[0] + row.jb[c][1] * v[1])
+    };
+    // smoothness: bends cost most, slopes a little, being anywhere but at rest a trifle
+    const BEND: f64 = 1.2;
+    const SLOPE: f64 = 0.12;
+    const REST: f64 = 0.004;
+    let stiff = |x: &[[f64; 2]], out: &mut [[f64; 2]]| {
+        for (k, v) in x.iter().enumerate() {
+            out[k][0] += REST * v[0];
+            out[k][1] += REST * v[1];
+        }
+        for &(o, nx, ny) in &shape {
+            let mut line = |k: usize, by: usize| {
+                for c in 0..2 {
+                    let d = SLOPE * (x[k + by][c] - x[k][c]);
+                    out[k + by][c] += d;
+                    out[k][c] -= d;
+                }
+            };
+            for y in 0..ny {
+                for i in 0..nx {
+                    let k = o + y * nx + i;
+                    if i + 1 < nx {
+                        line(k, 1);
+                    }
+                    if y + 1 < ny {
+                        line(k, nx);
+                    }
+                }
+            }
+            let mut bend = |k: usize, by: usize| {
+                for c in 0..2 {
+                    let d = BEND * (x[k][c] - 2.0 * x[k + by][c] + x[k + 2 * by][c]);
+                    out[k][c] += d;
+                    out[k + by][c] -= 2.0 * d;
+                    out[k + 2 * by][c] += d;
+                }
+            };
+            for y in 0..ny {
+                for i in 0..nx {
+                    let k = o + y * nx + i;
+                    if i + 2 < nx {
+                        bend(k, 1);
+                    }
+                    if y + 2 < ny {
+                        bend(k, nx);
+                    }
+                }
+            }
+        }
+    };
+    let back = |rows: &[Row], e: &dyn Fn(&Row) -> [f64; 2], out: &mut [[f64; 2]]| {
+        for row in rows {
+            let v = e(row);
+            for (p, j, sign) in [(&row.a, &row.ja, row.w), (&row.b, &row.jb, -row.w)] {
+                let g = [j[0][0] * v[0] + j[1][0] * v[1], j[0][1] * v[0] + j[1][1] * v[1]];
+                for (k, w) in p {
+                    out[*k][0] += sign * w * g[0];
+                    out[*k][1] += sign * w * g[1];
+                }
+            }
+        }
+    };
+    let dot = |a: &[[f64; 2]], b: &[[f64; 2]]| a.iter().zip(b).map(|(p, q)| p[0] * q[0] + p[1] * q[1]).sum::<f64>();
+    for _ in 0..5 {
+        // conjugate gradient
+        let mut r = vec![[0f64; 2]; n];
+        back(&rows, &|row| left(row, &x), &mut r);
+        let mut s = vec![[0f64; 2]; n];
+        stiff(&x, &mut s);
+        r.iter_mut().zip(&s).for_each(|(a, b)| *a = [a[0] - b[0], a[1] - b[1]]);
+        let mut p = r.clone();
+        let mut rr = dot(&r, &r);
+        let stop = rr * 1e-8 + 1e-12;
+        for _ in 0..400 {
+            if rr < stop {
+                break;
+            }
+            let mut q = vec![[0f64; 2]; n];
+            let zero = |row: &Row| {
+                let l = left(row, &p);
+                [row.r[0] - l[0], row.r[1] - l[1]]
+            };
+            back(&rows, &zero, &mut q);
+            stiff(&p, &mut q);
+            let a = rr / dot(&p, &q).max(1e-30);
+            for k in 0..n {
+                for c in 0..2 {
+                    x[k][c] += a * p[k][c];
+                    r[k][c] -= a * q[k][c];
+                }
+            }
+            let next = dot(&r, &r);
+            let b = next / rr;
+            rr = next;
+            for k in 0..n {
+                p[k] = [r[k][0] + b * p[k][0], r[k][1] + b * p[k][1]];
+            }
+        }
+        // measures that do not fit a smooth correction count less
+        let mut e: Vec<f64> = rows.iter().map(|w| { let l = left(w, &x); l[0].hypot(l[1]) }).collect();
+        let errors = e.clone();
+        e.sort_by(f64::total_cmp);
+        let s = (2.0 * e.get(e.len() / 2).copied().unwrap_or(1.0)).max(1.0);
+        for (row, e) in rows.iter_mut().zip(errors) {
+            row.w = 1.0 / (1.0 + (e / s).powi(2));
+        }
+    }
+    for (i, m) in model.mesh.iter_mut().enumerate() {
+        m.d.copy_from_slice(&x[first[i]..first[i + 1]]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// resampling
+
+/// Where each point of the straightened picture is taken from, every `STEP`
+/// pixels, as a displacement.
+struct Field {
+    nx: usize,
+    ny: usize,
+    d: Vec<[f32; 2]>,
+}
+
+const STEP: usize = 16;
+
+impl Field {
+    fn of(model: &Model, i: usize) -> Field {
+        let l = &model.lenses[model.lens[i]];
+        let (nx, ny) = (l.w as usize / STEP + 2, l.h as usize / STEP + 2);
+        let d = (0..nx * ny)
+            .into_par_iter()
+            .map(|k| {
+                let p = [(k % nx * STEP) as f64, (k / nx * STEP) as f64];
+                let q = model.from_camera(i, l.unproject(p)).unwrap_or(p);
+                let m = model.mesh[i].at(q);
+                [(q[0] + m[0] - p[0]) as f32, (q[1] + m[1] - p[1]) as f32]
+            })
+            .collect();
+        Field { nx, ny, d }
+    }
+
+    fn largest(&self) -> f32 {
+        self.d.iter().map(|d| d[0].hypot(d[1])).fold(0.0, f32::max)
+    }
+
+    /// Pixels to leave out on each side (left, right, top, bottom): they would
+    /// come from outside of the original.
+    fn margins(&self, w: usize, h: usize) -> [i64; 4] {
+        let mut m = [0f32; 4];
+        for (k, d) in self.d.iter().enumerate() {
+            let (x, y) = ((k % self.nx * STEP) as f32, (k / self.nx * STEP) as f32);
+            if x < 2.0 * STEP as f32 { m[0] = m[0].max(-d[0] - x) }
+            if x > w as f32 - 2.0 * STEP as f32 { m[1] = m[1].max(x.min(w as f32) + d[0] - w as f32) }
+            if y < 2.0 * STEP as f32 { m[2] = m[2].max(-d[1] - y) }
+            if y > h as f32 - 2.0 * STEP as f32 { m[3] = m[3].max(y.min(h as f32) + d[1] - h as f32) }
+        }
+        m.map(|v| if v > 0.5 { v.ceil() as i64 } else { 0 })
+    }
+
+    #[inline]
+    fn at(&self, x: usize, y: usize) -> [f32; 2] {
+        let (i, j) = (x / STEP, y / STEP);
+        let (a, b) = (((x % STEP) as f32 + 0.5) / STEP as f32, ((y % STEP) as f32 + 0.5) / STEP as f32);
+        let k = j * self.nx + i;
+        debug_assert!(j + 1 < self.ny);
+        let (p, q, r, s) = (self.d[k], self.d[k + 1], self.d[k + self.nx], self.d[k + self.nx + 1]);
+        [0, 1].map(|c| (p[c] * (1.0 - a) + q[c] * a) * (1.0 - b) + (r[c] * (1.0 - a) + s[c] * a) * b)
+    }
+}
+
+/// Lanczos weights (3 lobes) for 256 positions between two pixels.
+fn lanczos() -> Vec<[f32; 6]> {
+    let sinc = |x: f64| if x.abs() < 1e-9 { 1.0 } else { (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x) };
+    (0..=256)
+        .map(|k| {
+            let t = k as f64 / 256.0;
+            let mut w = [0f64; 6];
+            for (i, v) in w.iter_mut().enumerate() {
+                let x = i as f64 - 2.0 - t;
+                *v = if x.abs() < 3.0 { sinc(x) * sinc(x / 3.0) } else { 0.0 };
+            }
+            let s: f64 = w.iter().sum();
+            w.map(|v| (v / s) as f32)
+        })
+        .collect()
+}
+
+/// `src` (3 values for each pixel) taken along `field`.
+fn resample<T: Copy + Send + Sync + Default>(src: &[T], w: usize, h: usize, field: &Field, get: impl Fn(T) -> f32 + Sync, put: impl Fn(f32) -> T + Sync) -> Vec<T> {
+    let table = lanczos();
+    let mut out = vec![T::default(); w * h * 3];
+    out.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
+        for (x, o) in row.chunks_exact_mut(3).enumerate() {
+            let d = field.at(x, y);
+            let (u, v) = (x as f32 + d[0], y as f32 + d[1]);
+            let (i, j) = (u.floor(), v.floor());
+            let (wx, wy) = (&table[((u - i) * 256.0 + 0.5) as usize], &table[((v - j) * 256.0 + 0.5) as usize]);
+            let (i, j) = (i as isize - 2, j as isize - 2);
+            let inside = i >= 0 && j >= 0 && i + 6 <= w as isize && j + 6 <= h as isize;
+            let mut s = [0f32; 3];
+            for (b, wb) in wy.iter().enumerate() {
+                let line = (j + b as isize).clamp(0, h as isize - 1) as usize * w;
+                let mut t = [0f32; 3];
+                if inside {
+                    let k = (line + i as usize) * 3;
+                    for (p, wa) in src[k..k + 18].chunks_exact(3).zip(wx) {
+                        for c in 0..3 {
+                            t[c] += wa * get(p[c]);
+                        }
+                    }
+                } else {
+                    for (a, wa) in wx.iter().enumerate() {
+                        let k = (line + (i + a as isize).clamp(0, w as isize - 1) as usize) * 3;
+                        for c in 0..3 {
+                            t[c] += wa * get(src[k + c]);
+                        }
+                    }
+                }
+                for c in 0..3 {
+                    s[c] += wb * t[c];
+                }
+            }
+            for c in 0..3 {
+                o[c] = put(s[c]);
+            }
+        }
+    });
+    out
+}
+
+/// Writes the straightened copy of a picture; nothing lost but what JPEG at its
+/// best loses, and nothing at all for the other formats.
+fn straighten(from: &Path, to: &Path, field: &Field) -> Result<PathBuf> {
+    use image::codecs::{jpeg::JpegEncoder, tiff::TiffEncoder};
+    use image::{ImageDecoder, ImageEncoder};
+    let mut decoder = image::ImageReader::open(from)?.with_guessed_format()?.into_decoder()?;
+    let icc = decoder.icc_profile().ok().flatten();
+    let img = image::DynamicImage::from_decoder(decoder).with_context(|| format!("lecture de {}", from.display()))?;
+    let (w, h) = img.dimensions();
+    let deep = matches!(img.color(), image::ColorType::Rgb16 | image::ColorType::Rgba16 | image::ColorType::L16 | image::ColorType::La16);
+    let to = to.with_extension(if deep { "tif" } else { "jpg" });
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&to)?);
+    if deep {
+        let px = resample(img.to_rgb16().as_raw(), w as usize, h as usize, field, |v: u16| v as f32, |v| v.round().clamp(0.0, 65535.0) as u16);
+        let bytes: Vec<u8> = px.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        TiffEncoder::new(file).write_image(&bytes, w, h, image::ExtendedColorType::Rgb16)?;
+    } else {
+        let px = resample(img.to_rgb8().as_raw(), w as usize, h as usize, field, |v: u8| v as f32, |v| v.round().clamp(0.0, 255.0) as u8);
+        let mut e = JpegEncoder::new_with_quality(&mut file, 98);
+        if let Some(icc) = icc {
+            let _ = e.set_icc_profile(icc);
+        }
+        e.write_image(&px, w, h, image::ExtendedColorType::Rgb8)?;
+    }
+    Ok(to)
+}
+
+// ---------------------------------------------------------------------------
+
+/// Longest side of the grey pictures that are compared.
+const LOOK: u32 = 1920;
+
+fn grey(path: &Path) -> Result<(Grey, bool)> {
+    let img = image::open(path).with_context(|| format!("lecture de {}", path.display()))?;
+    let (w, h) = img.dimensions();
+    // see-through parts would need their own treatment: such pictures are left as they are
+    let see_through = img.color().has_alpha() && img.to_rgba8().pixels().any(|p| p[3] < 255);
+    let mut g = Grey { w: w as usize, h: h as usize, s: 1.0, px: img.into_luma8().into_raw() };
+    while g.w.max(g.h) as u32 > LOOK {
+        g = g.half();
+    }
+    Ok((g, see_through))
+}
+
+/// Makes the pictures `used` of the project `pto` agree. Sets their lens and
+/// orientation; pictures that had to be straightened are written in `dir`, and
+/// their new path is returned at their place.
+pub fn refine(pto: &mut Pto, images: &[PathBuf], used: &[usize], turning: Option<&Turning>, dir: &Path, ctx: &JobCtx) -> Result<(Report, Vec<Option<PathBuf>>)> {
+    const LABEL: &str = "Accord des images entre elles…";
+    let n = pto.image_count();
+    let mut report = Report::default();
+    let none = vec![None; n];
+    if n != images.len() || used.len() < 2 {
+        return Ok((report, none));
+    }
+    ctx.report("align", LABEL, 0.0);
+    // --- the project as a model
+    let mut lenses: Vec<Lens> = Vec::new();
+    let mut owner: Vec<usize> = Vec::new();
+    let mut lens = Vec::with_capacity(n);
+    let mut cams = Vec::with_capacity(n);
+    for i in 0..n {
+        let get = |k: &str| pto.image_f64(i, k);
+        let (Some((w, h)), Some(v)) = (pto.image_size(i), get("v")) else { return Ok((report, none)) };
+        let kind = pto.images()[i].get("f").unwrap_or("0").to_string();
+        if !matches!(kind.as_str(), "0" | "2" | "3") {
+            return Ok((report, none));
+        }
+        let from = pto.images()[i].link("v").unwrap_or(i);
+        let k = match owner.iter().position(|&o| o == from) {
+            Some(k) => k,
+            None => {
+                owner.push(from);
+                lenses.push(Lens { fisheye: kind != "0", w: w as f64, h: h as f64, p: [v, get("a").unwrap_or(0.0), get("b").unwrap_or(0.0), get("c").unwrap_or(0.0), get("d").unwrap_or(0.0), get("e").unwrap_or(0.0)] });
+                lenses.len() - 1
+            }
+        };
+        if (lenses[k].w, lenses[k].h) != (w as f64, h as f64) {
+            return Ok((report, none));
+        }
+        lens.push(k);
+        cams.push(rot::from_hugin(get("y").unwrap_or(0.0), get("p").unwrap_or(0.0), get("r").unwrap_or(0.0)));
+    }
+    let mesh = lens.iter().map(|&k| Mesh::new(lenses[k].w, lenses[k].h)).collect();
+    let speed = turning.filter(|t| t.speed.len() == n).map(|t| t.speed.clone()).unwrap_or_else(|| vec![[0.0; 3]; n]);
+    let turns = speed.iter().any(|s| rot::norm(*s) > 0.03);
+    let mut model = Model { lenses, lens, cams, speed, sideways: turning.is_some_and(|t| t.sideways), readout: 0.0, mesh };
+    if !model.lenses.iter().all(sane) {
+        return Ok((report, none));
+    }
+
+    // --- the pictures, in grey
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let looked: Vec<(Grey, bool)> = images
+        .par_iter()
+        .map(|p| {
+            ctx.check()?;
+            let g = grey(p)?;
+            ctx.sub(0.0, 0.2).count("align", LABEL, done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, n, "images");
+            Ok(g)
+        })
+        .collect::<Result<_>>()?;
+    let used: Vec<usize> = used.iter().copied().filter(|&i| i < n && !looked[i].1).collect();
+    let fine: Vec<Grey> = looked.into_iter().map(|g| g.0).collect();
+    let coarse: Vec<Grey> = fine.iter().map(Grey::half).collect();
+    // pixels per radian: of the original pictures, of the reduced ones
+    let full = used.iter().map(|&i| model.lenses[model.lens[i]].focal()).fold(0.0, f64::max);
+    let scale = used.iter().map(|&i| model.lenses[model.lens[i]].focal() * fine[i].s).fold(0.0, f64::max);
+    let step = |s: f64| 0.8 * PATCH as f64 / s;
+
+    // --- lens, sensor, orientations
+    let first = consistent(measure(&model, &coarse, &used, step(scale / 2.0) * 0.7, scale / 2.0, 0.0, full, ctx), &model, full);
+    ctx.check()?;
+    // too little in common to conclude anything
+    if first.len() < 12 * used.len().max(4) {
+        return Ok((report, none));
+    }
+    report.before = quantiles(&first);
+    let original = model.clone();
+    ctx.report("align", LABEL, 0.3);
+    fit(&mut model, &first, &used, false, false, full);
+    fit(&mut model, &first, &used, true, turns, full);
+    let second = consistent(measure(&model, &fine, &used, step(scale), scale, 1.0, full, ctx), &model, full);
+    ctx.check()?;
+    ctx.report("align", LABEL, 0.45);
+    if second.len() >= 12 * used.len().max(4) {
+        fit(&mut model, &second, &used, true, turns, full);
+    }
+    let mut last = consistent(measure(&model, &fine, &used, step(scale), scale, 2.0, full, ctx), &model, full);
+    ctx.check()?;
+    report.fitted = quantiles(&last);
+    // the measures are not the same ones: a fit that is no better is not kept
+    if report.fitted.0 > report.before.0 * 0.98 && report.fitted.1 > report.before.1 * 0.98 {
+        model = original;
+        last = first;
+    }
+    report.readout_ms = model.readout * 1000.0;
+
+    // --- what no lens and no orientation explains
+    ctx.report("align", LABEL, 0.55);
+    for turn in 3..6 {
+        elastic(&mut model, &last, full);
+        ctx.check()?;
+        let next = consistent(measure(&model, &fine, &used, step(scale) * 0.8, scale, turn as f64, full, ctx), &Model { ..model.clone() }, full);
+        ctx.check()?;
+        report.after = quantiles(&next);
+        ctx.report("align", LABEL, 0.55 + 0.07 * (turn - 2) as f32);
+        // the last measure only judges
+        if turn < 5 {
+            last.extend(next);
+        }
+    }
+
+    // --- the pictures, straightened
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let mut paths = none;
+    let mut margins = vec![[0i64; 4]; n];
+    for (k, &i) in used.iter().enumerate() {
+        ctx.check()?;
+        let field = Field::of(&model, i);
+        if field.largest() > 0.5 {
+            let name = images[i].file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| format!("{i:04}"));
+            let l = &model.lenses[model.lens[i]];
+            margins[i] = field.margins(l.w as usize, l.h as usize);
+            paths[i] = Some(straighten(&images[i], &dir.join(format!("{name}_r")), &field)?);
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        ctx.sub(0.76, 1.0).count("align", "Redressement des images…", k + 1, used.len(), "images");
+    }
+    report.changed = count.into_inner();
+    for (i, img) in pto.images_mut().into_iter().enumerate() {
+        let (y, p, r) = rot::to_hugin(&model.cams[i]);
+        for (k, v) in [("y", y), ("p", p), ("r", r)] {
+            if img.link(k).is_none() {
+                img.set_f64(k, v);
+            }
+        }
+        for (k, v) in ["v", "a", "b", "c", "d", "e"].iter().zip(model.lenses[model.lens[i]].p) {
+            if img.link(k).is_none() {
+                img.set_f64(k, v);
+            }
+        }
+        if let Some(p) = &paths[i] {
+            img.set_str("n", &p.to_string_lossy());
+            let l = &model.lenses[model.lens[i]];
+            let m = margins[i];
+            if m != [0; 4] && !l.fisheye && img.get("S").is_none() {
+                img.set("S", format!("{},{},{},{}", m[0], l.w as i64 - m[1], m[2], l.h as i64 - m[3]));
+            }
+        }
+    }
+    Ok((report, paths))
+}

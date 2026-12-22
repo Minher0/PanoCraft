@@ -471,28 +471,23 @@ async fn save_hugin_project(app: AppHandle, state: State<'_, Shared>, doc: u32, 
         let project = work.project()?;
         let mut pto: Pto = project.current_pto()?;
         let dst = PathBuf::from(&path);
-        // photos of a reopened project may only exist in its working folder
-        let lasting = |f: &PathBuf| f.is_file() && !f.starts_with(&project.dir);
-        let originals: Vec<PathBuf> = match &project.source {
-            Source::Photos { files } if files.iter().all(lasting) => files.clone(),
-            _ => {
-                let dir = dst.with_extension("").with_file_name(format!("{}_images", dst.file_stem().unwrap_or_default().to_string_lossy()));
-                std::fs::create_dir_all(&dir)?;
-                let n = project.images.len();
-                project
-                    .images
-                    .iter()
-                    .enumerate()
-                    .map(|(k, f)| {
-                        ctx.count("save", "Copie des images…", k, n, "images");
-                        let to = dir.join(f.file_name().unwrap());
-                        std::fs::copy(f, &to)?;
-                        Ok(to)
-                    })
-                    .collect::<anyhow::Result<Vec<_>>>()?
-            }
-        };
-        for (img, orig) in pto.images_mut().into_iter().zip(&originals) {
+        // the pictures as they were assembled (straightened): the originals
+        // would not fit this project
+        let dir = dst.with_extension("").with_file_name(format!("{}_images", dst.file_stem().unwrap_or_default().to_string_lossy()));
+        std::fs::create_dir_all(&dir)?;
+        let n = project.images.len();
+        let copies: Vec<PathBuf> = project
+            .images
+            .iter()
+            .enumerate()
+            .map(|(k, f)| {
+                ctx.count("save", "Copie des images…", k, n, "images");
+                let to = dir.join(f.file_name().unwrap());
+                std::fs::copy(f, &to)?;
+                Ok(to)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        for (img, orig) in pto.images_mut().into_iter().zip(&copies) {
             img.set_str("n", &orig.to_string_lossy());
         }
         pto.save(&dst)

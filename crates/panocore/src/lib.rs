@@ -10,6 +10,7 @@ pub mod exposure;
 pub mod imageops;
 pub mod job;
 pub mod pto;
+pub mod refine;
 pub mod render;
 pub mod rot;
 pub mod telemetry;

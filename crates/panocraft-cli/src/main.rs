@@ -51,6 +51,19 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
+        Some("refine") => {
+            // agreement of the pictures of a kept project (debugging aid): refine <dossier>/align <sortie>
+            let (dir, out) = (PathBuf::from(&args[1]), PathBuf::from(&args[2]));
+            let (last, used, turning): (String, Vec<usize>, Option<panocore::refine::Turning>) = serde_json::from_str(&std::fs::read_to_string(dir.join("refine.json"))?)?;
+            let mut pto = panocore::pto::Pto::load(&dir.join(last))?;
+            let images: Vec<PathBuf> = (0..pto.image_count()).filter_map(|i| pto.image_path(i)).map(PathBuf::from).collect();
+            std::fs::create_dir_all(&out)?;
+            let t = Instant::now();
+            let (report, _) = panocore::refine::refine(&mut pto, &images, &used, turning.as_ref(), &out, &JobCtx::silent())?;
+            pto.save(&out.join("refined.pto"))?;
+            println!("{report:#?}\n{:.1} s", t.elapsed().as_secs_f32());
+            Ok(())
+        }
         Some("stitch") => stitch(&engine, &args[1..]),
         Some("analyze") => {
             // camera motion and frame selection of a video (debugging aid)
@@ -75,11 +88,12 @@ fn run() -> Result<()> {
             let listed: Option<Vec<usize>> = args.iter().position(|a| a == "--frames").and_then(|i| args.get(i + 1)).map(|v| {
                 v.split(',').filter_map(|x| x.trim().parse::<usize>().ok()).filter_map(|f| m.frames.iter().position(|fr| fr.index >= f)).collect()
             });
+            println!("{} images complètes retenues sur {}", sel.iter().filter(|&&i| m.frames[i].key).count(), sel.len());
             println!("vue manquée par la sélection : {:.2} % de la sphère", 100.0 * panocore::video::missed_view(&m, &sel));
             for &i in listed.as_ref().unwrap_or(&sel) {
                 let [y, p, r] = m.hugin(i);
                 let f = &m.frames[i];
-                println!("image {:5}  lacet {y:7.1}°  tangage {p:6.1}°  roulis {r:6.1}°  netteté {:8.1}  fiabilité {:.2}{}", f.index, f.sharpness, f.confidence, if blur[i] { "  (bougé)" } else { "" });
+                println!("image {:5}  lacet {y:7.1}°  tangage {p:6.1}°  roulis {r:6.1}°  netteté {:8.1}  fiabilité {:.2}  vitesse {:.3}{}{}", f.index, f.sharpness, f.confidence, f.speed, if f.key { "  complète" } else { "" }, if blur[i] { "  (bougé)" } else { "" });
             }
             Ok(())
         }

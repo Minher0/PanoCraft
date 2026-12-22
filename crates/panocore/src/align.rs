@@ -67,11 +67,14 @@ pub struct AlignOptions {
     /// it is right to a few degrees everywhere.
     #[serde(default)]
     pub recorded: bool,
+    /// Video: how fast the camera turned at each image.
+    #[serde(skip)]
+    pub turning: Option<crate::refine::Turning>,
 }
 
 impl Default for AlignOptions {
     fn default() -> Self {
-        AlignOptions { sequential: false, lens: LensType::Rectilinear, hfov: None, celeste: true, initial: None, unreliable: vec![], times: vec![], segments: vec![], stretches: vec![], recorded: false }
+        AlignOptions { sequential: false, lens: LensType::Rectilinear, hfov: None, celeste: true, initial: None, unreliable: vec![], times: vec![], segments: vec![], stretches: vec![], recorded: false, turning: None }
     }
 }
 
@@ -310,7 +313,7 @@ fn needy_images(pto: &Pto) -> Vec<usize> {
 }
 
 /// Aligns `images` and writes the result to `<dir>/aligned.pto`.
-pub fn align(engine: &Engine, dir: &Path, images: &[PathBuf], opts: &AlignOptions, ctx: &JobCtx) -> Result<(PathBuf, PanoInfo)> {
+pub fn align(engine: &Engine, dir: &Path, images: &[PathBuf], opts: &AlignOptions, ctx: &JobCtx) -> Result<(PathBuf, PanoInfo, Vec<Option<PathBuf>>)> {
     if images.len() < 2 {
         bail!("Il faut au moins deux images pour créer un panorama.");
     }
@@ -347,8 +350,8 @@ pub fn align(engine: &Engine, dir: &Path, images: &[PathBuf], opts: &AlignOption
     };
     // shares of the time: matches first, by far
     let (w_cp, w_opt) = match (opts.sequential, opts.recorded, initial.is_some()) {
-        (false, ..) => (0.75, 0.93),
-        (true, true, _) => (0.8, 0.93),
+        (false, ..) => (0.7, 0.85),
+        (true, true, _) => (0.75, 0.85),
         (true, false, true) => (0.75, 0.88),
         (true, false, false) => (0.4, 0.5),
     };
@@ -481,7 +484,36 @@ pub fn align(engine: &Engine, dir: &Path, images: &[PathBuf], opts: &AlignOption
         }
     }
 
-    // 5. output parameters
+    // 5. every pixel: lens, sensor, small moves of the camera
+    let mut straight = vec![None; n];
+    {
+        let mut pto = Pto::load(&dir.join(&last))?;
+        let mut in_place = pto.connected_groups().into_iter().next().unwrap_or_default();
+        in_place.extend(placed.iter().copied().filter(|i| !in_place.contains(i)).collect::<Vec<_>>());
+        in_place.sort_unstable();
+        let to = images[0].parent().unwrap_or(dir);
+        if std::env::var_os("PANOCRAFT_VERBOSE").is_some() {
+            // (to run it again alone: panocraft-cli refine)
+            std::fs::write(dir.join("refine.json"), serde_json::to_string(&(&last, &in_place, &opts.turning))?)?;
+        }
+        match crate::refine::refine(&mut pto, images, &in_place, opts.turning.as_ref(), to, &ctx.sub(w_opt.max(0.85), 0.95)) {
+            Ok((report, paths)) => {
+                if std::env::var_os("PANOCRAFT_VERBOSE").is_some() {
+                    eprintln!("accord des images : {report:?}");
+                }
+                pto.save(&dir.join("refined.pto"))?;
+                last = "refined.pto".into();
+                straight = paths;
+            }
+            Err(e) if crate::job::is_cancelled(&e) => return Err(e),
+            // the panorama is worth having all the same
+            Err(e) => eprintln!("accord des images : {e:#}"),
+        }
+    }
+    let now: Vec<PathBuf> = images.iter().zip(&straight).map(|(i, s)| s.clone().unwrap_or_else(|| i.clone())).collect();
+    let images = &now[..];
+
+    // 6. output parameters
     ctx.report("align", "Redressement…", 0.95);
     if opts.sequential {
         // brightness and tint, now that every frame is in place
@@ -504,7 +536,7 @@ pub fn align(engine: &Engine, dir: &Path, images: &[PathBuf], opts: &AlignOption
     let out = dir.join("aligned.pto");
     let info = finalize(engine, dir, "p8.pto", &out, &placed, ctx)?;
     ctx.report("align", "Alignement terminé", 1.0);
-    Ok((out, info))
+    Ok((out, info, straight))
 }
 
 /// Removes the matches that contradict the motion estimate `initial` by far:

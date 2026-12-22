@@ -96,6 +96,13 @@ pub fn orthonormalize(m: &M3) -> M3 {
     [x, y, z]
 }
 
+/// Inverse of [`exp`]: the axis of a rotation, as long as its angle.
+pub fn log(r: &M3) -> V3 {
+    let v = [r[2][1] - r[1][2], r[0][2] - r[2][0], r[1][0] - r[0][1]];
+    let s = norm(v);
+    if s < 1e-12 { [0.0; 3] } else { scale(v, angle(r) / s) }
+}
+
 /// Angle of a rotation matrix, radians.
 pub fn angle(r: &M3) -> f64 {
     let c = (r[0][0] + r[1][1] + r[2][2] - 1.0) / 2.0;

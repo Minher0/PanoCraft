@@ -110,6 +110,42 @@ pub fn resize_rgba8(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
     image::imageops::resize(img, w.max(1), h.max(1), image::imageops::FilterType::Triangle)
 }
 
+/// Hugin's tools only blend pictures in red, green and blue: black and white,
+/// palette and printing colours are converted. Writes the copy near `dst` and
+/// returns its path; None when the picture is fine as it is.
+pub fn in_colour(src: &Path, dst: &Path) -> Result<Option<std::path::PathBuf>> {
+    use image::codecs::{jpeg::JpegEncoder, tiff::TiffEncoder};
+    use image::{ExtendedColorType as C, ImageDecoder, ImageEncoder};
+    let Ok(Ok(mut decoder)) = image::ImageReader::open(src)?.with_guessed_format().map(|r| r.into_decoder()) else { return Ok(None) };
+    if matches!(decoder.original_color_type(), C::Rgb8 | C::Rgba8 | C::Rgb16 | C::Rgba16 | C::Rgb32F | C::Rgba32F) {
+        return Ok(None);
+    }
+    // (the lens, and which side is up)
+    let exif = decoder.exif_metadata().ok().flatten();
+    let img = DynamicImage::from_decoder(decoder).with_context(|| format!("lecture de {}", src.display()))?;
+    let deep = matches!(img.color(), image::ColorType::L16 | image::ColorType::La16 | image::ColorType::Rgb16 | image::ColorType::Rgba16);
+    let see_through = img.color().has_alpha();
+    if deep || see_through {
+        let dst = dst.with_extension("tif");
+        let out = TiffEncoder::new(std::io::BufWriter::new(std::fs::File::create(&dst)?));
+        let (w, h) = (img.width(), img.height());
+        match (deep, see_through) {
+            (true, true) => out.write_image(&img.to_rgba16().iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<u8>>(), w, h, C::Rgba16)?,
+            (true, false) => out.write_image(&img.to_rgb16().iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<u8>>(), w, h, C::Rgb16)?,
+            _ => out.write_image(&img.to_rgba8(), w, h, C::Rgba8)?,
+        }
+        return Ok(Some(dst));
+    }
+    let dst = dst.with_extension("jpg");
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&dst)?);
+    let mut e = JpegEncoder::new_with_quality(&mut file, 98);
+    if let Some(exif) = exif {
+        let _ = e.set_exif_metadata(exif);
+    }
+    e.write_image(&img.to_rgb8(), img.width(), img.height(), C::Rgb8)?;
+    Ok(Some(dst))
+}
+
 /// Writes a JPEG proxy of `src` whose long edge is at most `max_edge`.
 /// Returns the scale factor (proxy / original), 1.0 when no proxy was needed.
 pub fn make_proxy(src: &Path, dst: &Path, max_edge: u32) -> Result<f64> {

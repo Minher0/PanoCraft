@@ -258,6 +258,8 @@ pub struct Project {
     align_info: Option<PanoInfo>,
     /// Video: camera orientation (Hugin's yaw, pitch, roll) estimated for each extracted frame.
     initial: Option<Vec<[f64; 3]>>,
+    /// How fast the camera turned at each frame.
+    turning: Option<crate::refine::Turning>,
     /// Video: field of view of the frames (measured or assumed) and camera
     /// model of the motion analysis.
     video_lens: Option<(f64, Lens)>,
@@ -321,7 +323,7 @@ impl Project {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         let dir = work_root().join(format!("p{stamp}-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).with_context(|| format!("création de {}", dir.display()))?;
-        Ok(Project { dir, source, images: vec![], proxies: vec![], aligned: None, view: View::default(), current: None, info: None, align_info: None, initial: None, video_lens: None, frame_times: None, stretches: None, plain: vec![], blurred: None, sphere: None, revision: AtomicUsize::new(0) })
+        Ok(Project { dir, source, images: vec![], proxies: vec![], aligned: None, view: View::default(), current: None, info: None, align_info: None, initial: None, turning: None, video_lens: None, frame_times: None, stretches: None, plain: vec![], blurred: None, sphere: None, revision: AtomicUsize::new(0) })
     }
 
     /// What makes an assembled panorama, to save it.
@@ -367,6 +369,9 @@ impl Project {
                         ctx.sub(0.0, 0.5).count("prepare", "Préparation des photos…", i, n, "photos");
                         let ext = f.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "jpg".into());
                         let dst = src_dir.join(format!("img_{i:04}.{ext}"));
+                        if let Some(plain) = imageops::in_colour(f, &dst)? {
+                            return Ok(plain);
+                        }
                         if std::fs::hard_link(f, &dst).is_err() {
                             std::fs::copy(f, &dst).with_context(|| format!("copie de {}", f.display()))?;
                         }
@@ -386,6 +391,7 @@ impl Project {
                 let blur = video::motion_blurred(&motion.frames);
                 self.blurred = (frames.len() == sel.len()).then(|| sel.iter().map(|&i| blur[i]).collect());
                 self.video_lens = Some((motion.hfov, motion.lens));
+                self.turning = (frames.len() == sel.len()).then(|| crate::refine::Turning { speed: sel.iter().map(|&i| motion.speed(i, info.fps)).collect(), sideways: info.rotation.rem_euclid(180) == 90 });
                 // a new tracking segment wherever the tracking was lost between two kept frames
                 let mut segments = Vec::with_capacity(sel.len());
                 let mut seg = 0;
@@ -438,8 +444,9 @@ impl Project {
         };
         let (times, segments) = if sequential { self.frame_times.clone().unwrap_or_default() } else { Default::default() };
         let (stretches, recorded) = if sequential { self.stretches.clone().unwrap_or_default() } else { Default::default() };
-        let opts = AlignOptions { sequential, lens: settings.lens, hfov, celeste: true, initial, unreliable, times, segments, stretches, recorded };
-        let (pto, mut info) = align::align(engine, &self.dir.join("align"), &self.images, &opts, ctx)?;
+        let opts = AlignOptions { sequential, lens: settings.lens, hfov, celeste: true, initial, unreliable, times, segments, stretches, recorded, turning: self.turning.clone() };
+        let (pto, mut info, straight) = align::align(engine, &self.dir.join("align"), &self.images, &opts, ctx)?;
+        self.take_straight(&straight)?;
         // video: blurred frames already shown by sharp ones are not rendered
         if let (Some((_, lens)), Some(blur)) = (&self.video_lens, &self.blurred) {
             let aligned = Pto::load(&pto)?;
@@ -462,6 +469,33 @@ impl Project {
         self.info = Some(info.clone());
         self.align_info = Some(info.clone());
         Ok(info)
+    }
+
+    /// The pictures that were straightened replace those they come from.
+    fn take_straight(&mut self, straight: &[Option<PathBuf>]) -> Result<()> {
+        let changed: Vec<usize> = (0..self.images.len()).filter(|&i| straight.get(i).is_some_and(Option::is_some)).collect();
+        for &i in &changed {
+            let Some(new) = &straight[i] else { continue };
+            if std::env::var_os("PANOCRAFT_VERBOSE").is_none() {
+                let _ = std::fs::remove_file(&self.images[i]);
+            }
+            self.images[i] = new.clone();
+        }
+        let proxy_dir = self.dir.join("proxy");
+        let fresh = changed
+            .par_iter()
+            .map(|&i| {
+                let dst = proxy_dir.join(format!("prx_{i:04}.jpg"));
+                let s = imageops::make_proxy(&self.images[i], &dst, PROXY_EDGE)?;
+                Ok(if s < 1.0 { (dst.to_string_lossy().into_owned(), s) } else { (self.images[i].to_string_lossy().into_owned(), 1.0) })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (i, p) in changed.into_iter().zip(fresh) {
+            self.proxies[i] = p;
+        }
+        // (what they were corrected for is no longer in them)
+        self.turning = None;
+        Ok(())
     }
 
     pub fn current_pto(&self) -> Result<Pto> {
