@@ -194,7 +194,7 @@ fn stitch(engine: &Engine, args: &[String]) -> Result<()> {
     }
     let crop = if crop_all || fill != FillMode::None { if fill != FillMode::None { preview.bounds } else { NRect::FULL } } else { preview.autocrop };
 
-    let res = project.export(engine, &ExportOptions { path: out.clone(), format, jpeg_quality: quality, scale, crop, fill }, inp, &ctx.sub(0.7, 1.0))?;
+    let res = project.export(engine, &ExportOptions { path: out.clone(), format, jpeg_quality: quality, scale, crop, fill }, &ctx.sub(0.7, 1.0))?;
     eprintln!("✔ {} ({}×{}, {} pixels complétés) en {:.1}s", res.path.display(), res.width, res.height, res.filled_pixels, t0.elapsed().as_secs_f32());
     if !keep {
         project.discard();
