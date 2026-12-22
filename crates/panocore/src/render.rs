@@ -59,6 +59,20 @@ pub fn render(engine: &Engine, job: &RenderJob, ctx: &JobCtx) -> Result<Canvas> 
         bail!("Aucune image n'est visible dans le cadre choisi.");
     }
 
+    if std::env::var_os("PANOCRAFT_ENBLEND").is_none() {
+        // (what follows is the way out should this one fail)
+        match crate::merge::merge(&layers, crop, job.wrap, &ctx.sub(w_project, 1.0)) {
+            Ok(img) => {
+                for l in &layers {
+                    let _ = std::fs::remove_file(l);
+                }
+                ctx.report("blend", "Fusion des images…", 1.0);
+                return Ok(Canvas { img, x: crop.left, y: crop.top });
+            }
+            Err(e) if crate::job::is_cancelled(&e) => return Err(e),
+            Err(e) => eprintln!("fusion : {e:#}"),
+        }
+    }
     let out = job.dir.join("blend.tif");
     if job.blender == Blender::Fast {
         let bctx = ctx.sub(w_project, 1.0);

@@ -51,6 +51,16 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
+        Some("merge") => {
+            // joins layers written by nona (debugging aid): merge <sortie> <largeur> <hauteur> <0|1> <couches…>
+            let (w, h): (i64, i64) = (args[2].parse()?, args[3].parse()?);
+            let files: Vec<PathBuf> = args[5..].iter().map(PathBuf::from).collect();
+            let t = Instant::now();
+            let img = panocore::merge::merge(&files, panocore::pto::CropLrtb { left: 0, right: w, top: 0, bottom: h }, args[4] == "1", &JobCtx::silent())?;
+            println!("{:.2} s", t.elapsed().as_secs_f32());
+            img.to_rgb8().save(&args[1])?;
+            Ok(())
+        }
         Some("refine") => {
             // agreement of the pictures of a kept project (debugging aid): refine <dossier>/align <sortie>
             let (dir, out) = (PathBuf::from(&args[1]), PathBuf::from(&args[2]));
