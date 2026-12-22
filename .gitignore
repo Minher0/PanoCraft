@@ -7,3 +7,4 @@ node_modules/
 *.part
 .DS_Store
 /ui/public/demo
+__pycache__/

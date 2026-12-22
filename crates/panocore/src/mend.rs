@@ -96,13 +96,27 @@ impl Layer {
     }
 }
 
-/// Fills the holes of `canvas` that some of the `layers` cover. Returns the
-/// number of holes.
-pub fn mend(canvas: &mut Canvas, layers: &[PathBuf], progress: &dyn Fn(usize)) -> Result<usize> {
-    mend_with(canvas, layers.len(), &|i| Layer::load(&layers[i]), progress)
+/// What [`mend`] did.
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    /// So many holes were filled.
+    Mended(usize),
+    /// A hole is too large: the seam itself is wrong. Nothing was filled.
+    BadSeam,
 }
 
-fn mend_with(canvas: &mut Canvas, count: usize, load: &(dyn Fn(usize) -> Result<Layer> + Sync), progress: &dyn Fn(usize)) -> Result<usize> {
+/// A hole with a black core larger than this share of the panorama is not a
+/// patch lost between seams. Filling it would leave the dark halo around it,
+/// as wide as the hole.
+const BAD_SEAM: f64 = 0.0005;
+
+/// Fills the holes of `canvas` that some of the `layers` cover; if `strict`,
+/// not when one of them is so large that the images should be blended again.
+pub fn mend(canvas: &mut Canvas, layers: &[PathBuf], strict: bool, progress: &dyn Fn(usize)) -> Result<Outcome> {
+    mend_with(canvas, layers.len(), &|i| Layer::load(&layers[i]), strict, progress)
+}
+
+fn mend_with(canvas: &mut Canvas, count: usize, load: &(dyn Fn(usize) -> Result<Layer> + Sync), strict: bool, progress: &dyn Fn(usize)) -> Result<Outcome> {
     let (w, h) = (canvas.width() as i64, canvas.img.height() as i64);
     let (ox, oy) = (canvas.x, canvas.y);
     let img = &canvas.img;
@@ -173,6 +187,10 @@ fn mend_with(canvas: &mut Canvas, count: usize, load: &(dyn Fn(usize) -> Result<
             }
         }
         holes.push(all);
+    }
+    let core = |pixels: &Vec<usize>| pixels.iter().filter(|&&i| state[i] == 2).count();
+    if strict && holes.iter().any(|p| core(p) as f64 > BAD_SEAM * (w * h) as f64) {
+        return Ok(Outcome::BadSeam);
     }
     let mut cache: std::collections::HashMap<usize, Layer> = Default::default();
     let mut mended = 0;
@@ -260,7 +278,7 @@ fn mend_with(canvas: &mut Canvas, count: usize, load: &(dyn Fn(usize) -> Result<
         }
         mended += 1;
     }
-    Ok(mended)
+    Ok(Outcome::Mended(mended))
 }
 
 #[cfg(test)]
@@ -291,7 +309,22 @@ mod tests {
     }
 
     fn run(c: &mut Canvas, make: &(dyn Fn(usize) -> Layer + Sync)) -> usize {
-        mend_with(c, 2, &|i| Ok(make(i)), &|_| {}).unwrap()
+        match mend_with(c, 2, &|i| Ok(make(i)), false, &|_| {}).unwrap() {
+            Outcome::Mended(n) => n,
+            Outcome::BadSeam => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn a_large_hole_means_a_wrong_seam() {
+        let whole = |i: usize| Ok(if i == 0 { layer(0, 0, 220, 140, 0) } else { layer(60, 0, 160, 140, 0) });
+        // 20 × 100 pixels out of 200 × 100, then two lone pixels
+        let mut c = result(|x, _| (80..100).contains(&x));
+        let before = c.img.clone();
+        assert_eq!(mend_with(&mut c, 2, &whole, true, &|_| {}).unwrap(), Outcome::BadSeam);
+        assert_eq!(before, c.img);
+        let mut c = result(|x, y| y == 30 && [150, 154].contains(&x));
+        assert_eq!(mend_with(&mut c, 2, &whole, true, &|_| {}).unwrap(), Outcome::Mended(2));
     }
 
     #[test]

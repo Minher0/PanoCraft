@@ -6,6 +6,14 @@ Les changements à venir s'écrivent sous « Non publié » ; `scripts/bump-vers
 
 ## [Non publié]
 
+## [0.4.1] - 2026-12-22
+
+Des exports sans traînée sombre.
+
+### Corrections
+
+- **Plus de traînée sombre sur un raccord dans l'image exportée.** Avec 12 photos ou moins, la fusion se trompait de temps en temps, alors que l'aperçu était parfait. PanoCraft le détecte et refait la fusion autrement. Les panoramas qui n'avaient pas ce défaut ne changent pas.
+
 ## [0.4.0] - 2026-12-22
 
 Toute l'interface est refaite : le panorama occupe la fenêtre, les réglages flottent autour.
