@@ -28,6 +28,7 @@ get gsl.tar.gz 69614b7005133a2d3a75827044164de98670568382e3192888a3185578451a70 
 get hugin.tar.bz2 7cf8eb33a6a8848cc7f816faf4bc88389228883d5513136dccb5cb243912ab79 "https://downloads.sourceforge.net/project/hugin/hugin/hugin-2025.0/hugin-2025.0.1.tar.bz2"
 get jpeg.tar.gz 3a13a5ba767dc8264bc40b185e41368a80d5d5f945944d1dbaa4b2fb0099f4e5 "$D/libj/libjpeg-turbo/libjpeg-turbo_3.1.3.orig.tar.gz"
 get lcms2.tar.gz d873d34ad8b9b4cea010631f1a6228d2087475e4dc5e763eb81acc23d9d45a51 "$D/l/lcms2/lcms2_2.16.orig.tar.gz"
+get mimalloc.tar.xz 9f8a5c6d00f5dc5cd288079c1b86bbdf307f7b826f1ac06c63d283644364f0aa "$D/m/mimalloc/mimalloc_3.7.2+ds.orig.tar.xz"
 get ndk.zip dfb20d396df28ca02a8c708314b814a4d961dc9074f9a161932746f815aa552f "https://dl.google.com/android/repository/android-ndk-r28c-linux.zip"
 get pano13.tar.xz 07a0ae6755ba0fc2053ea9937a42ff802524f1c30953d5922ddcab5e3f53681c "$D/libp/libpano13/libpano13_2.9.23+dfsg.orig.tar.xz"
 get png.tar.gz a9d4df463d36a6e5f9c29bd6f4967312d17e996c1854f3511f833924eb1993cf "$D/libp/libpng1.6/libpng1.6_1.6.58.orig.tar.gz"

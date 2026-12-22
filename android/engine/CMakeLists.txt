@@ -45,6 +45,36 @@ string(SUBSTRING "${utils}" ${to} -1 tail)
 file(CONFIGURE OUTPUT ${GEN}/utils.cpp @ONLY CONTENT "${head}static void DestroyContext() {}\nbool initGPU(int*, char**) { return false; }\n${tail}")
 set_source_files_properties(${GEN}/utils.cpp PROPERTIES INCLUDE_DIRECTORIES ${H}/hugin_base/hugin_utils)
 
+# Keypoints kept from one search to the next (cpfind --cache): written whole,
+# where the original rounds them to six digits, so that using them again gives
+# what finding them again would. And an image without any (a plain sky) is no
+# longer an error when they are read.
+file(READ ${H}/hugin_cpfind/localfeatures/KeyPointIO.cpp keys)
+function(swap from to)
+  string(FIND "${keys}" "${from}" at)
+  if(at EQUAL -1)
+    message(FATAL_ERROR "KeyPointIO.cpp has changed: ${from}")
+  endif()
+  string(LENGTH "${from}" n)
+  string(SUBSTRING "${keys}" 0 ${at} head)
+  math(EXPR at "${at} + ${n}")
+  string(SUBSTRING "${keys}" ${at} -1 tail)
+  set(keys "${head}${to}${tail}" PARENT_SCOPE)
+endfunction()
+swap("in && nKeypoints > 0" "in && nKeypoints >= 0")
+swap("in >> k->_y >> k->_x >> k->_scale >> k->_ori >> k->_score;" "double at[5]; in.get(); in.read((char*)at, sizeof(at)); k->_y = at[0]; k->_x = at[1]; k->_scale = at[2]; k->_ori = at[3]; k->_score = at[4];")
+swap("for (int j = 0; j < dims; j++)
+            {
+                in >> k->_vec[j];
+            }" "in.read((char*)k->_vec, dims * sizeof(double));")
+swap("o << y << \" \" << x << \" \" << scale << \" \" << orientation << \" \" << score;
+    for (int i = 0; i < dims; i++)
+    {
+        o << \" \" << vec[i];
+    }" "const double at[5] = {y, x, scale, orientation, score}; o.write((const char*)at, sizeof(at)); o.write((const char*)vec, dims * sizeof(double));")
+file(CONFIGURE OUTPUT ${GEN}/KeyPointIO.cpp @ONLY CONTENT "${keys}")
+set_source_files_properties(${GEN}/KeyPointIO.cpp PROPERTIES INCLUDE_DIRECTORIES ${H}/hugin_cpfind/localfeatures)
+
 # --- libraries ---------------------------------------------------------------
 include_directories(BEFORE ${GEN} ${H}/hugin_base ${H} ${H}/celeste ${H}/hugin_cpfind ${H}/foreign ${LIBS}/include)
 foreach(l vigraimpex tiff jpeg png lcms2 exiv2 expat pano13 sqlite3 gsl gslcblas fftw3)
@@ -67,9 +97,17 @@ add_library(celeste STATIC ${celeste})
 target_link_libraries(celeste PUBLIC huginbase)
 
 file(GLOB features ${H}/hugin_cpfind/localfeatures/*.cpp)
-list(FILTER features EXCLUDE REGEX "main\\.cpp$")
-add_library(localfeatures STATIC ${features})
+list(FILTER features EXCLUDE REGEX "(main|KeyPointIO)\\.cpp$")
+add_library(localfeatures STATIC ${features} ${GEN}/KeyPointIO.cpp)
 target_link_libraries(localfeatures PUBLIC huginbase)
+
+# Android's own memory manager makes threads wait for each other at every large
+# block, and matching asks for one at every comparison: `new` goes to mimalloc.
+set(MI ${HUGIN}/../mimalloc)
+file(CONFIGURE OUTPUT ${GEN}/new.cpp CONTENT "#include <mimalloc-new-delete.h>\n")
+add_library(memory OBJECT ${MI}/src/static.c ${GEN}/new.cpp)
+target_include_directories(memory PRIVATE ${MI}/include ${MI}/src)
+target_compile_definitions(memory PRIVATE MI_STATIC_LIB)
 
 # --- tools ---------------------------------------------------------------------
 foreach(t pto_gen cpclean linefind autooptimiser nona verdandi)
@@ -80,5 +118,5 @@ add_executable(pano_modify ${H}/tools/pano_modify.cpp ${H}/tools/IniParser.cpp $
 target_link_libraries(pano_modify huginbase)
 
 file(GLOB cpfind ${H}/hugin_cpfind/cpfind/*.cpp)
-add_executable(cpfind ${cpfind})
+add_executable(cpfind ${cpfind} $<TARGET_OBJECTS:memory>)
 target_link_libraries(cpfind localfeatures celeste flann_cpp)

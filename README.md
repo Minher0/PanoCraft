@@ -129,6 +129,7 @@ PanoCraft est distribué sous **GPL-3.0-or-later** (voir `LICENSE`). Composants 
 | Composant | Licence |
 |---|---|
 | Hugin, enblend/enfuse | GPL-2.0-or-later |
+| mimalloc (Android) | MIT |
 | FFmpeg (build stable « essentials » de Gyan) | GPL-3.0 |
 | ONNX Runtime, DirectML | MIT, licence DirectML de Microsoft |
 | Modèle LaMa (téléchargé au premier usage) | Apache-2.0 |

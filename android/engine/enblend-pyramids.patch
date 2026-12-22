@@ -1,0 +1,91 @@
+--- a/src/enblend.h
++++ b/src/enblend.h
+@@ -354,12 +354,48 @@
+         vigra::Rect2D roiBB_uBB = roiBB;
+         roiBB_uBB.moveBy(-uBB.upperLeft());
+ 
+-        // Build Gaussian pyramid from mask.
+-        std::vector<MaskPyramidType*> *maskGP =
+-            gaussianPyramid<MaskType, MaskPyramidType,
+-                            MaskPyramidIntegerBits, MaskPyramidFractionBits,
+-                            SKIPSMMaskPixelType>(numLevels, wraparoundForBlend,
+-                                                 vigra_ext::apply(roiBB_uBB, srcImageRange(*mask)));
++        // PanoCraft: the three pyramids do not depend on each other (the black
++        // image only changes outside of the ROI before its own is built), so
++        // they are computed together.
++        std::vector<MaskPyramidType*>* maskGP = nullptr;
++        std::vector<ImagePyramidType*>* whiteLP = nullptr;
++        std::vector<ImagePyramidType*>* blackLP = nullptr;
++#ifdef OPENMP
++#pragma omp parallel sections num_threads(3)
++#endif
++        {
++#ifdef OPENMP
++#pragma omp section
++#endif
++            whiteLP =
++                laplacianPyramid<ImageType, AlphaType, ImagePyramidType,
++                                 ImagePyramidIntegerBits, ImagePyramidFractionBits,
++                                 SKIPSMImagePixelType, SKIPSMAlphaPixelType>
++                ("whiteGP",
++                 numLevels, wraparoundForBlend,
++                 vigra_ext::apply(roiBB, srcImageRange(*(whitePair.first))),
++                 vigra_ext::apply(roiBB, maskImage(*(whitePair.second))));
++#ifdef OPENMP
++#pragma omp section
++#endif
++            blackLP =
++                laplacianPyramid<ImageType, AlphaType, ImagePyramidType,
++                                 ImagePyramidIntegerBits, ImagePyramidFractionBits,
++                                 SKIPSMImagePixelType, SKIPSMAlphaPixelType>
++                ("blackGP",
++                 numLevels, wraparoundForBlend,
++                 vigra_ext::apply(roiBB, srcImageRange(*(blackPair.first))),
++                 vigra_ext::apply(roiBB, maskImage(*(blackPair.second))));
++#ifdef OPENMP
++#pragma omp section
++#endif
++            maskGP =
++                gaussianPyramid<MaskType, MaskPyramidType,
++                                MaskPyramidIntegerBits, MaskPyramidFractionBits,
++                                SKIPSMMaskPixelType>(numLevels, wraparoundForBlend,
++                                                     vigra_ext::apply(roiBB_uBB, srcImageRange(*mask)));
++        }
++
+ #ifdef DEBUG_EXPORT_PYRAMID
+         exportPyramid<SKIPSMMaskPixelType, MaskPyramidType>(maskGP, "mask");
+ #endif
+@@ -389,16 +425,6 @@
+         //                   2*anInputUnion*AlphaValueType +
+         //                   (4/3)*roiBB*MaskPyramidType
+ 
+-        // Build Laplacian pyramid from white image.
+-        std::vector<ImagePyramidType*>* whiteLP =
+-            laplacianPyramid<ImageType, AlphaType, ImagePyramidType,
+-                             ImagePyramidIntegerBits, ImagePyramidFractionBits,
+-                             SKIPSMImagePixelType, SKIPSMAlphaPixelType>
+-            ("whiteGP",
+-             numLevels, wraparoundForBlend,
+-             vigra_ext::apply(roiBB, srcImageRange(*(whitePair.first))),
+-             vigra_ext::apply(roiBB, maskImage(*(whitePair.second))));
+-
+         // mem usage after = 2*anInputUnion*ImageValueType + 2*anInputUnion*AlphaValueType
+         //                   + (4/3)*roiBB*MaskPyramidType + (4/3)*roiBB*ImagePyramidType
+         // mem xsection = 4 * roiBB.width() * SKIPSMImagePixelType
+@@ -409,16 +435,6 @@
+         // mem usage after = anInputUnion*ImageValueType + 2*anInputUnion*AlphaValueType
+         //                   + (4/3)*roiBB*MaskPyramidType + (4/3)*roiBB*ImagePyramidType
+ 
+-        // Build Laplacian pyramid from black image.
+-        std::vector<ImagePyramidType*>* blackLP =
+-            laplacianPyramid<ImageType, AlphaType, ImagePyramidType,
+-                             ImagePyramidIntegerBits, ImagePyramidFractionBits,
+-                             SKIPSMImagePixelType, SKIPSMAlphaPixelType>
+-            ("blackGP",
+-             numLevels, wraparoundForBlend,
+-             vigra_ext::apply(roiBB, srcImageRange(*(blackPair.first))),
+-             vigra_ext::apply(roiBB, maskImage(*(blackPair.second))));
+-
+ #ifdef DEBUG_EXPORT_PYRAMID
+         exportPyramid<SKIPSMImagePixelType, ImagePyramidType>(blackLP, "enblend_black_lp");
+ #endif

@@ -18,6 +18,8 @@ if [ ! -f "$OUT/build/enblend.ok" ]; then
   BIN=$(ls -d "${NDK%/}"/toolchains/llvm/prebuilt/*/bin)
   case $ABI in arm64-v8a) T=aarch64-linux-android ;; x86_64) T=x86_64-linux-android ;; esac
   grep -q '<limits>' "$WORK/src/enblend/src/minimizer.cc" || sed -i 's/^#include <gsl\/gsl_errno.h>/#include <limits>\n&/' "$WORK/src/enblend/src/minimizer.cc"
+  # three independent computations run together (same pixels, a fifth less time)
+  grep -q 'PanoCraft: the three pyramids' "$WORK/src/enblend/src/enblend.h" || patch -d "$WORK/src/enblend" -p1 < "$HERE/engine/enblend-pyramids.patch"
   mkdir -p "$OUT/build/enblend"
   # configure insists on LaTeX, for a documentation that is not built
   mkdir -p "$OUT/build/no-latex"; for t in latex pdflatex; do printf '#!/bin/sh\n' > "$OUT/build/no-latex/$t"; chmod +x "$OUT/build/no-latex/$t"; done

@@ -119,13 +119,30 @@ fn file_name(p: &Path) -> String {
     p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// Phones (and the ARM computer of the tests) run the engine built by android/.
+const OWN_ENGINE: bool = cfg!(any(target_os = "android", all(target_arch = "aarch64", target_os = "linux")));
+
+/// Folder of the keypoints kept from one search to the next.
+const KEYS: &str = "keys";
+
+/// The same search, which keeps the keypoints it finds, or starts from those
+/// already there: only for the same images of the same project, looked at in the
+/// same way. Our build of cpfind writes them exactly; the original one rounds
+/// them, which would change the matches a little.
+fn keeping(mut v: Vec<String>) -> Vec<String> {
+    if OWN_ENGINE {
+        v.extend(args(&["--cache", &format!("--keypath={KEYS}")]));
+    }
+    v
+}
+
 /// How many images cpfind should look at together, when it cannot tell: on
 /// Linux it counts the "core id" lines of /proc/cpuinfo, that ARM processors
 /// (phones) do not have, and falls back to one image at a time. Same rule as its
 /// own (all the cores but one), within the memory left. The matches do not
 /// depend on it.
 fn cpfind_threads(pto: &Pto, full_scale: bool) -> Option<usize> {
-    if !cfg!(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android"))) {
+    if !OWN_ENGINE {
         return None;
     }
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
@@ -349,10 +366,25 @@ pub fn align(engine: &Engine, dir: &Path, images: &[PathBuf], opts: &AlignOption
         if initial.is_some() && opts.recorded {
             run_cpfind(engine, dir, &celeste(args(&["--prealigned"])), "p0.pto", "p1.pto", n, &ctx.sub(0.02, w_cp * 0.8))?;
         } else {
-            run_cpfind(engine, dir, &celeste(args(&["--linearmatch", "--linearmatchlen=3"])), "p0.pto", "p1.pto", n, &ctx.sub(0.02, w_cp * 0.4))?;
+            let twice = initial.is_some();
+            let mode = celeste(args(&["--linearmatch", "--linearmatchlen=3"]));
+            if twice {
+                let _ = std::fs::remove_dir_all(dir.join(KEYS));
+                std::fs::create_dir_all(dir.join(KEYS))?;
+            }
+            run_cpfind(engine, dir, &if twice { keeping(mode) } else { mode }, "p0.pto", "p1.pto", n, &ctx.sub(0.02, w_cp * 0.4))?;
         }
         if initial.is_some() && !opts.recorded {
-            run_cpfind(engine, dir, &celeste(args(&["--prealigned"])), "p0.pto", "p1s.pto", n, &ctx.sub(w_cp * 0.4, w_cp * 0.8))?;
+            // the same images again: their keypoints are known
+            let mode = celeste(args(&["--prealigned"]));
+            let part = ctx.sub(w_cp * 0.4, w_cp * 0.8);
+            let done = run_cpfind(engine, dir, &keeping(mode.clone()), "p0.pto", "p1s.pto", n, &part);
+            let _ = std::fs::remove_dir_all(dir.join(KEYS));
+            if done.is_err() || !dir.join("p1s.pto").is_file() {
+                // (kept ones unreadable, for want of room for instance)
+                ctx.check()?;
+                run_cpfind(engine, dir, &mode, "p0.pto", "p1s.pto", n, &part)?;
+            }
             merge_control_points(&dir.join("p1.pto"), &dir.join("p1s.pto"))?;
         }
         // frames of sky that Celeste left (nearly) bare: their own matches on
