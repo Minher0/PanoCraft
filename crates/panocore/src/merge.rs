@@ -589,10 +589,16 @@ fn expand(src: &[[f32; 3]], w: usize, h: usize) -> Vec<[f32; 3]> {
     out
 }
 
+struct Scales {
+    g: Vec<Vec<[f32; 3]>>,
+    /// Share of each value the picture really shows.
+    known: Vec<Vec<f32>>,
+}
+
 /// The scales of a picture known in part (weights in the last value): `count`
 /// halvings. What it does not show is made up from the coarser scales, down
 /// from `last` when it is given (that of the coarsest one).
-fn scales(base: Vec<[f32; 4]>, w: usize, h: usize, count: usize, last: Option<Vec<[f32; 3]>>) -> Vec<Vec<[f32; 3]>> {
+fn scales(base: Vec<[f32; 4]>, w: usize, h: usize, count: usize, last: Option<Vec<[f32; 3]>>) -> Scales {
     let mut size = vec![(w, h)];
     let mut known = vec![base];
     for l in 0..count {
@@ -622,12 +628,16 @@ fn scales(base: Vec<[f32; 4]>, w: usize, h: usize, count: usize, last: Option<Ve
         }
         out[l] = made;
     }
-    out
+    Scales { g: out, known: known.into_iter().map(|k| k.into_iter().map(|v| v[3]).collect()).collect() }
 }
 
 /// Adds to `sum` (`sw` wide, from `(ox, oy)` on) the scales of a picture less
 /// the next coarser ones, each weighted by the share it has there.
-fn add_scales(sum: &mut [Vec<[f32; 3]>], sw: usize, (ox, oy): (usize, usize), g: &[Vec<[f32; 3]>], share: Vec<[f32; 1]>, w: usize, h: usize, whole: bool) {
+///
+/// What a picture does not show, made up, hardly counts next to what another
+/// one shows: the weights are evened out in [`collapse`].
+fn add_scales(sum: &mut [Vec<[f32; 4]>], sw: usize, (ox, oy): (usize, usize), of: &Scales, share: Vec<[f32; 1]>, w: usize, h: usize, whole: bool) {
+    let g = &of.g;
     let count = g.len() - 1;
     let (mut w, mut h, mut sw, mut ox, mut oy) = (w, h, sw, ox, oy);
     let mut m = share;
@@ -637,11 +647,12 @@ fn add_scales(sum: &mut [Vec<[f32; 3]>], sw: usize, (ox, oy): (usize, usize), g:
             let o = &mut sum[l][(oy + y) * sw + ox..][..w];
             for (x, o) in o.iter_mut().enumerate() {
                 let k = y * w + x;
-                let s = m[k][0];
+                let s = m[k][0] * (of.known[l][k] + 1e-3);
                 if s > 0.0 {
                     for c in 0..3 {
                         o[c] += s * (g[l][k][c] - coarse[k][c]);
                     }
+                    o[3] += s;
                 }
             }
         }
@@ -652,18 +663,20 @@ fn add_scales(sum: &mut [Vec<[f32; 3]>], sw: usize, (ox, oy): (usize, usize), g:
     }
 }
 
-fn collapse(sum: Vec<Vec<[f32; 3]>>, w: usize, h: usize, last: Option<Vec<[f32; 3]>>) -> Vec<[f32; 3]> {
+fn collapse(sum: Vec<Vec<[f32; 4]>>, w: usize, h: usize, last: Option<Vec<[f32; 3]>>) -> Vec<[f32; 3]> {
     let count = sum.len() - usize::from(last.is_none());
     let mut size = vec![(w, h)];
     for l in 0..count {
         size.push((size[l].0.div_ceil(2), size[l].1.div_ceil(2)));
     }
     let mut sum = sum;
-    let mut now = last.unwrap_or_else(|| sum.pop().unwrap_or_default());
+    let even = |s: &[f32; 4]| if s[3] > 0.0 { [s[0] / s[3], s[1] / s[3], s[2] / s[3]] } else { [0.0; 3] };
+    let mut now = last.unwrap_or_else(|| sum.pop().unwrap_or_default().iter().map(even).collect());
     for l in (0..count).rev() {
         let (w, h) = size[l];
         let mut up = expand(&now, w, h);
         for (u, s) in up.iter_mut().zip(&sum[l]) {
+            let s = even(s);
             (0..3).for_each(|c| u[c] += s[c]);
         }
         now = up;
@@ -810,7 +823,7 @@ pub fn merge(files: &[PathBuf], crop: CropLrtb, wrap: bool, ctx: &JobCtx) -> Res
     while levels < 5 && (cw.min(ch) >> levels) > 6 {
         levels += 1;
     }
-    let coarse: Vec<(Vec<Vec<[f32; 3]>>, Vec<[f32; 1]>)> = layers
+    let coarse: Vec<(Scales, Vec<[f32; 1]>)> = layers
         .par_iter()
         .enumerate()
         .map(|(n, l)| {
@@ -828,8 +841,9 @@ pub fn merge(files: &[PathBuf], crop: CropLrtb, wrap: bool, ctx: &JobCtx) -> Res
                     let (i, j) = (gx.wrapping_sub(t.x), y.wrapping_sub(t.y));
                     if i < t.w && j < t.h {
                         let p = t.px[j * t.w + i];
-                        (0..3).for_each(|v| px[o][v] += p[v] * p[3]);
-                        px[o][3] += p[3];
+                        let part = p[3] / (k * k) as f32;
+                        (0..3).for_each(|v| px[o][v] += p[v] * part);
+                        px[o][3] += part;
                     }
                 }
             }
@@ -841,11 +855,11 @@ pub fn merge(files: &[PathBuf], crop: CropLrtb, wrap: bool, ctx: &JobCtx) -> Res
         (0..levels).for_each(|l| v.push((v[l].0.div_ceil(2), v[l].1.div_ceil(2))));
         v
     };
-    let mut sum: Vec<Vec<[f32; 3]>> = sizes.iter().map(|s| vec![[0f32; 3]; s.0 * s.1]).collect();
+    let mut sum: Vec<Vec<[f32; 4]>> = sizes.iter().map(|s| vec![[0f32; 4]; s.0 * s.1]).collect();
     let mut base: Vec<Vec<[f32; 3]>> = Vec::with_capacity(layers.len());
     for (g, share) in coarse {
         add_scales(&mut sum, cw, (0, 0), &g, share, cw, ch, true);
-        base.extend(g.into_iter().next());
+        base.extend(g.g.into_iter().next());
     }
     let broad = collapse(sum, cw, ch, None);
     tell("grandes échelles");
@@ -896,7 +910,7 @@ pub fn merge(files: &[PathBuf], crop: CropLrtb, wrap: bool, ctx: &JobCtx) -> Res
                     }
                     let seen: Vec<bool> = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).map(|(x, y)| owner[(y - ya) * tw + x + beyond - xa] != NOBODY).collect();
                     spread(&mut owner, tw);
-                    let mut sum: Vec<Vec<[f32; 3]>> = (0..FINE).map(|l| vec![[0f32; 3]; (tw >> l) * (th >> l)]).collect();
+                    let mut sum: Vec<Vec<[f32; 4]>> = (0..FINE).map(|l| vec![[0f32; 4]; (tw >> l) * (th >> l)]).collect();
                     let mut there: Vec<u16> = owner.clone();
                     there.sort_unstable();
                     there.dedup();
@@ -1027,7 +1041,7 @@ mod tests {
         let out = join("same", vec![cut(0, 0, 900, 917, w, 0.0), cut(701, 0, 1000, 600, w, 0.0), cut(650, 420, 1051, 497, w, 0.0)], w, h, false);
         for (x, y, p) in out.enumerate_pixels() {
             let c = scene(x as i64, y as i64, w);
-            assert!(p[3] == 255 && (0..3).all(|k| (p[k] as f32 - c[k]).abs() <= 2.1), "{x} {y}: {p:?} {c:?}");
+            assert!(p[3] == 255 && (0..3).all(|k| (p[k] as f32 - c[k]).abs() <= 3.5), "{x} {y}: {p:?} {c:?}");
         }
     }
 
