@@ -9,6 +9,7 @@ pub mod engine;
 pub mod exposure;
 pub mod imageops;
 pub mod job;
+pub mod place;
 pub mod pto;
 pub mod refine;
 pub mod render;

@@ -265,6 +265,52 @@ fn run_cpfind_among(engine: &Engine, dir: &Path, extra: &[String], input: &str, 
     out.save(&dir.join(output))
 }
 
+/// Field of view pto_gen writes for a photo that does not tell its focal length.
+const ASSUMED: f64 = 50.0;
+
+/// Places the photos of p3.pto (see [`crate::place`]), looks for the matches
+/// that the first search had no reason to look for, then evens out the
+/// exposures: p4.pto. False when the matches do not allow it.
+fn place_photos(engine: &Engine, dir: &Path, known: bool, opts: &AlignOptions, ctx: &JobCtx) -> Result<bool> {
+    ctx.report("align", "Alignement des images…", 0.0);
+    let mut pto = Pto::load(&dir.join("p3.pto"))?;
+    let group = pto.connected_groups().into_iter().next().unwrap_or_default();
+    let Some(first) = crate::place::place(&mut pto, &group, known) else { return Ok(false) };
+    ctx.check()?;
+    if !first.missing.is_empty() {
+        // a turn that closes, rows one above the other…
+        let mut touched: Vec<usize> = first.missing.iter().flat_map(|p| [p.0, p.1]).collect();
+        touched.sort_unstable();
+        touched.dedup();
+        pto.save(&dir.join("p3s.pto"))?;
+        let mut mode = args(&[if touched.len() > 20 { "--prealigned" } else { "--allpairs" }]);
+        if opts.celeste {
+            mode.push("--celeste".into());
+        }
+        let part = ctx.sub(0.05, 0.5);
+        if run_cpfind_among(engine, dir, &mode, "p3s.pto", "p3n.pto", &touched, &part).is_ok() {
+            let before = pto.lines.len();
+            let known_lines: std::collections::HashSet<String> = pto.lines.iter().filter_map(|l| if let crate::pto::Line::C(c) = l { Some(format!("{c:?}")) } else { None }).collect();
+            pto.lines.extend(Pto::load(&dir.join("p3n.pto"))?.lines.into_iter().filter(|l| {
+                let crate::pto::Line::C(c) = l else { return false };
+                let (a, b) = (c.get_f64("n").unwrap_or(-1.0) as usize, c.get_f64("N").unwrap_or(-1.0) as usize);
+                first.missing.contains(&(a.min(b), a.max(b))) && !known_lines.contains(&format!("{c:?}"))
+            }));
+            if pto.lines.len() > before {
+                crate::place::place(&mut pto, &group, known);
+            }
+        }
+        ctx.check()?;
+    }
+    if crate::place::drop_false_pairs(&mut pto, &group) > 0 {
+        crate::place::place(&mut pto, &group, known);
+    }
+    pto.save(&dir.join("p3p.pto"))?;
+    ctx.report("align", "Harmonisation des couleurs…", 0.5);
+    engine.run("autooptimiser", &args(&["-m", "-o", "p4.pto", "p3p.pto"]), dir, ctx, &mut |_| {})?;
+    Ok(true)
+}
+
 /// autooptimiser: positions, then lens (and exposure if `photometric`) when
 /// the matches allow.
 /// `fov`: the field of view is known (measured from a video): if the lens
@@ -445,7 +491,10 @@ pub fn align(engine: &Engine, dir: &Path, images: &[PathBuf], opts: &AlignOption
     if engine.run("linefind", &args(&["-o", "p3.pto", "p2.pto"]), dir, ctx, &mut |_| {}).is_err() {
         std::fs::copy(dir.join("p2.pto"), dir.join("p3.pto"))?;
     }
-    optimise(engine, dir, "p3.pto", "p4.pto", fov_guard, !opts.sequential, &ctx.sub(w_cp + 0.05, w_opt))?;
+    let known = opts.hfov.is_some() || Pto::load(&dir.join("p0.pto"))?.image_f64(0, "v").is_some_and(|v| v != ASSUMED);
+    if opts.sequential || !place_photos(engine, dir, known, opts, &ctx.sub(w_cp + 0.05, w_opt))? {
+        optimise(engine, dir, "p3.pto", "p4.pto", fov_guard, !opts.sequential, &ctx.sub(w_cp + 0.05, w_opt))?;
+    }
 
     // 4. sequences: with frames now placed, match every overlapping pair
     //    (closes 360° loops, links rows), then optimise again
@@ -531,7 +580,10 @@ pub fn align(engine: &Engine, dir: &Path, images: &[PathBuf], opts: &AlignOption
         pto.save(&dir.join("levelled.pto"))?;
         engine.run("pano_modify", &args(&["--center", "--fov=AUTO", "--canvas=AUTO", "-o", "p8.pto", "levelled.pto"]), dir, ctx, &mut |_| {})?;
     } else {
-        engine.run("pano_modify", &args(&["--straighten", "--center", "--fov=AUTO", "--canvas=AUTO", "-o", "p8.pto", &last]), dir, ctx, &mut |_| {})?;
+        let mut pto = Pto::load(&dir.join(&last))?;
+        level_photos(&mut pto, &Pto::load(&dir.join("p0.pto"))?);
+        pto.save(&dir.join("levelled.pto"))?;
+        engine.run("pano_modify", &args(&["--center", "--fov=AUTO", "--canvas=AUTO", "-o", "p8.pto", "levelled.pto"]), dir, ctx, &mut |_| {})?;
     }
     let out = dir.join("aligned.pto");
     let info = finalize(engine, dir, "p8.pto", &out, &placed, ctx)?;
@@ -659,6 +711,16 @@ pub fn level(pto: &mut Pto) {
     let known: Vec<M3> = (0..pto.image_count()).filter_map(|i| cam_of(pto, i)).collect();
     if !known.is_empty() {
         turn_upright(pto, rot::level_up(&known));
+    }
+}
+
+/// Same for photos; `read`: the project as first read, where a photo taken with
+/// the camera on its side has the roll written in it.
+fn level_photos(pto: &mut Pto, read: &Pto) {
+    let main = pto.connected_groups().into_iter().next().unwrap_or_default();
+    let upright: Vec<M3> = main.iter().filter_map(|&i| Some(rot::mul(&rot::transpose(&rot::from_hugin(0.0, 0.0, read.image_f64(i, "r").unwrap_or(0.0))), &cam_of(pto, i)?))).collect();
+    if !upright.is_empty() {
+        turn_upright(pto, rot::level_up(&upright));
     }
 }
 

@@ -54,16 +54,16 @@ pub struct Report {
 // camera
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Lens {
-    fisheye: bool,
-    w: f64,
-    h: f64,
+pub(crate) struct Lens {
+    pub fisheye: bool,
+    pub w: f64,
+    pub h: f64,
     /// Horizontal field of view (degrees), then Hugin's a, b, c, d, e.
-    p: [f64; 6],
+    pub p: [f64; 6],
 }
 
 impl Lens {
-    fn focal(&self) -> f64 {
+    pub(crate) fn focal(&self) -> f64 {
         let half = self.p[0].to_radians() / 2.0;
         self.w / 2.0 / if self.fisheye { half } else { half.tan() }
     }
@@ -75,7 +75,7 @@ impl Lens {
 
     /// Position in the picture (pixel `i` spans `[i, i+1)`) of a direction of
     /// the camera (x right, y down, z forward).
-    fn project(&self, v: V3) -> Option<[f64; 2]> {
+    pub(crate) fn project(&self, v: V3) -> Option<[f64; 2]> {
         let f = self.focal();
         let (x, y) = if self.fisheye {
             let rho = v[0].hypot(v[1]);
@@ -95,7 +95,7 @@ impl Lens {
         Some([x * s + self.w / 2.0 + self.p[4], y * s + self.h / 2.0 + self.p[5]])
     }
 
-    fn unproject(&self, q: [f64; 2]) -> V3 {
+    pub(crate) fn unproject(&self, q: [f64; 2]) -> V3 {
         let unit = self.w.min(self.h) / 2.0;
         let (x, y) = (q[0] - self.w / 2.0 - self.p[4], q[1] - self.h / 2.0 - self.p[5]);
         let seen = x.hypot(y) / unit;
@@ -124,7 +124,7 @@ impl Lens {
 
 /// Smooth displacement of a picture, known at the nodes of a grid.
 #[derive(Debug, Clone)]
-struct Mesh {
+pub(crate) struct Mesh {
     nx: usize,
     ny: usize,
     /// Pixels between nodes.
@@ -134,7 +134,7 @@ struct Mesh {
 }
 
 impl Mesh {
-    fn new(w: f64, h: f64) -> Mesh {
+    pub(crate) fn new(w: f64, h: f64) -> Mesh {
         // square cells, 20 along the longest side
         let cell = w.max(h) / 20.0;
         let (nx, ny) = ((w / cell).round().max(1.0) as usize + 1, (h / cell).round().max(1.0) as usize + 1);
@@ -161,17 +161,17 @@ impl Mesh {
 }
 
 #[derive(Clone)]
-struct Model {
-    lenses: Vec<Lens>,
+pub(crate) struct Model {
+    pub lenses: Vec<Lens>,
     /// Which lens took each picture.
-    lens: Vec<usize>,
+    pub lens: Vec<usize>,
     /// World to camera, at the middle of the picture.
-    cams: Vec<M3>,
-    speed: Vec<V3>,
-    sideways: bool,
+    pub cams: Vec<M3>,
+    pub speed: Vec<V3>,
+    pub sideways: bool,
     /// Seconds from the first line to the last one.
-    readout: f64,
-    mesh: Vec<Mesh>,
+    pub readout: f64,
+    pub mesh: Vec<Mesh>,
 }
 
 impl Model {
@@ -201,14 +201,45 @@ impl Model {
         Some(q)
     }
 
-    fn project(&self, i: usize, dir: V3) -> Option<[f64; 2]> {
+    /// Gives up the lenses that cannot be, each picture still aimed at the same place.
+    fn tame(&mut self) {
+        let old = self.lenses.clone();
+        for l in &mut self.lenses {
+            let plain = Lens { p: [l.p[0], 0.0, 0.0, 0.0, 0.0, 0.0], ..*l };
+            if !sane(l) || l.p[4].abs() > 0.03 * l.w || l.p[5].abs() > 0.03 * l.h {
+                *l = plain;
+            }
+        }
+        // a picture alone with its lens among many taken with another one is
+        // most likely one of them, cropped
+        let shots = |k: usize| self.lens.iter().filter(|&&l| l == k).count();
+        if let Some(main) = (0..old.len()).max_by_key(|&k| shots(k)).filter(|&k| 2 * shots(k) > self.lens.len()) {
+            let m = self.lenses[main];
+            for k in 0..old.len() {
+                let l = self.lenses[k];
+                if l != old[k] && k != main && shots(k) == 1 && l.fisheye == m.fisheye {
+                    let half = l.w / 2.0 / m.focal();
+                    self.lenses[k].p[0] = 2.0 * if l.fisheye { half } else { half.atan() }.to_degrees();
+                }
+            }
+        }
+        for (i, c) in self.cams.iter_mut().enumerate() {
+            let l = self.lens[i];
+            if old[l] != self.lenses[l] {
+                let centre = Lens { p: [old[l].p[0], 0.0, 0.0, 0.0, old[l].p[4], old[l].p[5]], ..old[l] }.unproject([old[l].w / 2.0, old[l].h / 2.0]);
+                *c = rot::orthonormalize(&rot::mul(&rot::align_vectors(centre, [0.0, 0.0, 1.0]), c));
+            }
+        }
+    }
+
+    pub(crate) fn project(&self, i: usize, dir: V3) -> Option<[f64; 2]> {
         let q = self.from_camera(i, rot::apply(&self.cams[i], dir))?;
         let d = self.mesh[i].at(q);
         Some([q[0] + d[0], q[1] + d[1]])
     }
 
     /// World direction of a position, without the mesh.
-    fn unproject(&self, i: usize, q: [f64; 2]) -> V3 {
+    pub(crate) fn unproject(&self, i: usize, q: [f64; 2]) -> V3 {
         let mut v = self.lenses[self.lens[i]].unproject(q);
         if self.readout != 0.0 {
             v = self.later(i, v, -self.when(i, q));
@@ -347,15 +378,15 @@ impl Matcher {
 
 /// The same thing seen by two pictures.
 #[derive(Clone, Copy)]
-struct Obs {
-    a: usize,
-    b: usize,
+pub(crate) struct Obs {
+    pub a: usize,
+    pub b: usize,
     /// Where it is in each (original pixels).
-    pa: [f64; 2],
-    pb: [f64; 2],
-    dir: V3,
+    pub pa: [f64; 2],
+    pub pb: [f64; 2],
+    pub dir: V3,
     /// Disagreement at the time of the measure, original pixels.
-    off: f64,
+    pub off: f64,
 }
 
 /// Two axes across a direction.
@@ -500,12 +531,17 @@ fn quantiles(obs: &[Obs]) -> (f64, f64) {
 
 /// Numbers fitted for each lens, and how far each may go without strong reasons.
 const LENS: usize = 6;
-fn lens_slack(l: &Lens) -> [f64; LENS] {
-    [0.04 * l.p[0], 0.06, 0.12, 0.12, 0.01 * l.w, 0.01 * l.h]
+fn lens_slack(l: &Lens, guessed: bool) -> [f64; LENS] {
+    if guessed {
+        // from a few matches: the angle, and the main distortion
+        [0.2 * l.p[0], 0.005, 0.05, 0.005, 1e-4 * l.w, 1e-4 * l.h]
+    } else {
+        [0.04 * l.p[0], 0.06, 0.12, 0.12, 0.01 * l.w, 0.01 * l.h]
+    }
 }
 
 /// Fits everything but the meshes to the measures (Levenberg–Marquardt, robust).
-fn fit(model: &mut Model, obs: &[Obs], used: &[usize], with_lens: bool, with_readout: bool, full: f64) {
+pub(crate) fn fit(model: &mut Model, obs: &[Obs], used: &[usize], with_lens: bool, with_readout: bool, guessed: bool, full: f64) {
     let (nl, nc) = (model.lenses.len(), used.len());
     let n = nl * LENS + 1 + 3 * nc;
     let slot: Vec<Option<usize>> = (0..model.cams.len()).map(|i| used.iter().position(|&u| u == i)).collect();
@@ -542,7 +578,7 @@ fn fit(model: &mut Model, obs: &[Obs], used: &[usize], with_lens: bool, with_rea
     let error = |m: &Model, o: &Obs| -> f64 { full * rot::norm(rot::sub(m.unproject(o.a, o.pa), m.unproject(o.b, o.pb))) };
     let cost = |m: &Model, s: f64| -> f64 {
         let data: f64 = obs.par_iter().map(|o| (1.0 + (error(m, o) / s).powi(2)).ln() * s * s).sum();
-        data + prior(m, &start, used, full, with_readout)
+        data + prior(m, &start, with_readout, guessed)
     };
     let mut damping = 1e-3;
     let mut errors: Vec<f64> = obs.par_iter().map(|o| error(model, o)).collect();
@@ -604,7 +640,7 @@ fn fit(model: &mut Model, obs: &[Obs], used: &[usize], with_lens: bool, with_rea
         // what is known beforehand
         for k in 0..n {
             let (weight, off) = if k < nl * LENS {
-                let sl = lens_slack(&start.lenses[k / LENS])[k % LENS];
+                let sl = lens_slack(&start.lenses[k / LENS], guessed)[k % LENS];
                 let w = LENS_WEIGHT / (sl * sl);
                 (w, model.lenses[k / LENS].p[k % LENS] - start.lenses[k / LENS].p[k % LENS])
             } else if k == nl * LENS {
@@ -662,12 +698,12 @@ fn fit(model: &mut Model, obs: &[Obs], used: &[usize], with_lens: bool, with_rea
 }
 
 /// How many measures the usual values are worth.
-const LENS_WEIGHT: f64 = 25.0;
+pub(crate) const LENS_WEIGHT: f64 = 25.0;
 
-fn prior(m: &Model, start: &Model, _used: &[usize], _full: f64, with_readout: bool) -> f64 {
+fn prior(m: &Model, start: &Model, with_readout: bool, guessed: bool) -> f64 {
     let mut c = 0.0;
     for (l, s) in m.lenses.iter().zip(&start.lenses) {
-        for (k, sl) in lens_slack(s).iter().enumerate() {
+        for (k, sl) in lens_slack(s, guessed).iter().enumerate() {
             c += LENS_WEIGHT * ((l.p[k] - s.p[k]) / sl).powi(2);
         }
     }
@@ -678,7 +714,7 @@ fn prior(m: &Model, start: &Model, _used: &[usize], _full: f64, with_readout: bo
 }
 
 /// A lens whose picture does not fold over itself.
-fn sane(l: &Lens) -> bool {
+pub(crate) fn sane(l: &Lens) -> bool {
     let [v, a, b, c, d, e] = l.p;
     let far = l.w.hypot(l.h) / l.w.min(l.h) * 1.05;
     v > 1.0
@@ -819,16 +855,28 @@ fn elastic(model: &mut Model, obs: &[Obs], full: f64) {
             }
         }
     };
-    let back = |rows: &[Row], e: &dyn Fn(&Row) -> [f64; 2], out: &mut [[f64; 2]]| {
-        for row in rows {
-            let v = e(row);
-            for (p, j, sign) in [(&row.a, &row.ja, row.w), (&row.b, &row.jb, -row.w)] {
-                let g = [j[0][0] * v[0] + j[1][0] * v[1], j[0][1] * v[0] + j[1][1] * v[1]];
-                for (k, w) in p {
-                    out[*k][0] += sign * w * g[0];
-                    out[*k][1] += sign * w * g[1];
+    // (always cut the same way: the same pictures give the same result)
+    let part = rows.len().div_ceil(8).max(2000);
+    let back = |rows: &[Row], e: &(dyn Fn(&Row) -> [f64; 2] + Sync), out: &mut [[f64; 2]]| {
+        let sums: Vec<Vec<[f64; 2]>> = rows
+            .par_chunks(part)
+            .map(|rows| {
+                let mut out = vec![[0f64; 2]; n];
+                for row in rows {
+                    let v = e(row);
+                    for (p, j, sign) in [(&row.a, &row.ja, row.w), (&row.b, &row.jb, -row.w)] {
+                        let g = [j[0][0] * v[0] + j[1][0] * v[1], j[0][1] * v[0] + j[1][1] * v[1]];
+                        for (k, w) in p {
+                            out[*k][0] += sign * w * g[0];
+                            out[*k][1] += sign * w * g[1];
+                        }
+                    }
                 }
-            }
+                out
+            })
+            .collect();
+        for s in sums {
+            out.iter_mut().zip(s).for_each(|(a, b)| *a = [a[0] + b[0], a[1] + b[1]]);
         }
     };
     let dot = |a: &[[f64; 2]], b: &[[f64; 2]]| a.iter().zip(b).map(|(p, q)| p[0] * q[0] + p[1] * q[1]).sum::<f64>();
@@ -839,9 +887,20 @@ fn elastic(model: &mut Model, obs: &[Obs], full: f64) {
         let mut s = vec![[0f64; 2]; n];
         stiff(&x, &mut s);
         r.iter_mut().zip(&s).for_each(|(a, b)| *a = [a[0] - b[0], a[1] - b[1]]);
-        let mut p = r.clone();
-        let mut rr = dot(&r, &r);
-        let stop = rr * 1e-8 + 1e-12;
+        // each node on the scale of what holds it
+        let mut hold = vec![REST + 4.0 * SLOPE + 12.0 * BEND; n];
+        for row in &rows {
+            for (p, j) in [(&row.a, &row.ja), (&row.b, &row.jb)] {
+                let size = 0.5 * (j[0][0].powi(2) + j[0][1].powi(2) + j[1][0].powi(2) + j[1][1].powi(2));
+                for (k, w) in p {
+                    hold[*k] += row.w * w * w * size;
+                }
+            }
+        }
+        let ease = |r: &[[f64; 2]]| -> Vec<[f64; 2]> { r.iter().zip(&hold).map(|(v, h)| [v[0] / h, v[1] / h]).collect() };
+        let mut p = ease(&r);
+        let mut rr = dot(&r, &p);
+        let stop = rr * 1e-7 + 1e-12;
         for _ in 0..400 {
             if rr < stop {
                 break;
@@ -860,11 +919,12 @@ fn elastic(model: &mut Model, obs: &[Obs], full: f64) {
                     r[k][c] -= a * q[k][c];
                 }
             }
-            let next = dot(&r, &r);
+            let z = ease(&r);
+            let next = dot(&r, &z);
             let b = next / rr;
             rr = next;
             for k in 0..n {
-                p[k] = [r[k][0] + b * p[k][0], r[k][1] + b * p[k][1]];
+                p[k] = [z[k][0] + b * p[k][0], z[k][1] + b * p[k][1]];
             }
         }
         // measures that do not fit a smooth correction count less
@@ -1029,7 +1089,7 @@ fn straighten(from: &Path, to: &Path, field: &Field) -> Result<PathBuf> {
 // ---------------------------------------------------------------------------
 
 /// Longest side of the grey pictures that are compared.
-const LOOK: u32 = 1920;
+const LOOK: u32 = 2400;
 
 fn grey(path: &Path) -> Result<(Grey, bool)> {
     let img = image::open(path).with_context(|| format!("lecture de {}", path.display()))?;
@@ -1041,6 +1101,49 @@ fn grey(path: &Path) -> Result<(Grey, bool)> {
         g = g.half();
     }
     Ok((g, see_through))
+}
+
+/// Lenses of a project, which one took each picture, and the orientations.
+pub(crate) fn read(pto: &Pto) -> Option<(Vec<Lens>, Vec<usize>, Vec<M3>)> {
+    let mut lenses: Vec<Lens> = Vec::new();
+    let mut owner: Vec<(usize, u32, u32)> = Vec::new();
+    let (mut lens, mut cams) = (vec![], vec![]);
+    for i in 0..pto.image_count() {
+        let get = |k: &str| pto.image_f64(i, k);
+        let ((w, h), v) = (pto.image_size(i)?, get("v")?);
+        let kind = pto.images()[i].get("f").unwrap_or("0").to_string();
+        if !matches!(kind.as_str(), "0" | "2" | "3") {
+            return None;
+        }
+        // (a cropped picture among the others is given a lens of its own)
+        let key = (pto.images()[i].link("v").unwrap_or(i), w as u32, h as u32);
+        let k = owner.iter().position(|&o| o == key).unwrap_or_else(|| {
+            owner.push(key);
+            lenses.push(Lens { fisheye: kind != "0", w: w as f64, h: h as f64, p: [v, get("a").unwrap_or(0.0), get("b").unwrap_or(0.0), get("c").unwrap_or(0.0), get("d").unwrap_or(0.0), get("e").unwrap_or(0.0)] });
+            lenses.len() - 1
+        });
+        lens.push(k);
+        cams.push(rot::from_hugin(get("y").unwrap_or(0.0), get("p").unwrap_or(0.0), get("r").unwrap_or(0.0)));
+    }
+    Some((lenses, lens, cams))
+}
+
+/// Writes back in the project what [`read`] took from it.
+pub(crate) fn write(pto: &mut Pto, model: &Model) {
+    let from: Vec<Option<usize>> = pto.images().iter().map(|p| p.link("v")).collect();
+    for (i, img) in pto.images_mut().into_iter().enumerate() {
+        let (y, p, r) = rot::to_hugin(&model.cams[i]);
+        for (k, v) in [("y", y), ("p", p), ("r", r)] {
+            img.set_f64(k, v);
+        }
+        // the lens stays shared by reference where it is the same
+        let shared = from[i].is_some_and(|o| model.lens[o] == model.lens[i]);
+        for (k, v) in ["v", "a", "b", "c", "d", "e"].iter().zip(model.lenses[model.lens[i]].p) {
+            if !shared || img.link(k).is_none() {
+                img.set_f64(k, v);
+            }
+        }
+    }
 }
 
 /// Makes the pictures `used` of the project `pto` agree. Sets their lens and
@@ -1055,37 +1158,23 @@ pub fn refine(pto: &mut Pto, images: &[PathBuf], used: &[usize], turning: Option
         return Ok((report, none));
     }
     ctx.report("align", LABEL, 0.0);
+    let began = std::time::Instant::now();
+    let tell = |what: &str, n: usize| {
+        if std::env::var_os("PANOCRAFT_VERBOSE").is_some() {
+            eprintln!("  accord : {what} ({n}) à {:.1} s", began.elapsed().as_secs_f32());
+        }
+    };
     // --- the project as a model
-    let mut lenses: Vec<Lens> = Vec::new();
-    let mut owner: Vec<usize> = Vec::new();
-    let mut lens = Vec::with_capacity(n);
-    let mut cams = Vec::with_capacity(n);
-    for i in 0..n {
-        let get = |k: &str| pto.image_f64(i, k);
-        let (Some((w, h)), Some(v)) = (pto.image_size(i), get("v")) else { return Ok((report, none)) };
-        let kind = pto.images()[i].get("f").unwrap_or("0").to_string();
-        if !matches!(kind.as_str(), "0" | "2" | "3") {
-            return Ok((report, none));
-        }
-        let from = pto.images()[i].link("v").unwrap_or(i);
-        let k = match owner.iter().position(|&o| o == from) {
-            Some(k) => k,
-            None => {
-                owner.push(from);
-                lenses.push(Lens { fisheye: kind != "0", w: w as f64, h: h as f64, p: [v, get("a").unwrap_or(0.0), get("b").unwrap_or(0.0), get("c").unwrap_or(0.0), get("d").unwrap_or(0.0), get("e").unwrap_or(0.0)] });
-                lenses.len() - 1
-            }
-        };
-        if (lenses[k].w, lenses[k].h) != (w as f64, h as f64) {
-            return Ok((report, none));
-        }
-        lens.push(k);
-        cams.push(rot::from_hugin(get("y").unwrap_or(0.0), get("p").unwrap_or(0.0), get("r").unwrap_or(0.0)));
-    }
+    let Some((lenses, lens, cams)) = read(pto) else { return Ok((report, none)) };
     let mesh = lens.iter().map(|&k| Mesh::new(lenses[k].w, lenses[k].h)).collect();
     let speed = turning.filter(|t| t.speed.len() == n).map(|t| t.speed.clone()).unwrap_or_else(|| vec![[0.0; 3]; n]);
     let turns = speed.iter().any(|s| rot::norm(*s) > 0.03);
     let mut model = Model { lenses, lens, cams, speed, sideways: turning.is_some_and(|t| t.sideways), readout: 0.0, mesh };
+    // a lens badly known (one cropped picture, few matches) can come out with
+    // its centre outside of the picture: start again from a plain one
+    let hugin = model.clone();
+    model.tame();
+    let tamed = model.lenses != hugin.lenses;
     if !model.lenses.iter().all(sane) {
         return Ok((report, none));
     }
@@ -1117,23 +1206,34 @@ pub fn refine(pto: &mut Pto, images: &[PathBuf], used: &[usize], turning: Option
         return Ok((report, none));
     }
     report.before = quantiles(&first);
+    if tamed && hugin.lenses.iter().all(sane) {
+        report.before = quantiles(&consistent(measure(&hugin, &coarse, &used, step(scale / 2.0) * 0.7, scale / 2.0, 0.0, full, ctx), &hugin, full));
+    }
+    tell("premières mesures", first.len());
     let original = model.clone();
     ctx.report("align", LABEL, 0.3);
-    fit(&mut model, &first, &used, false, false, full);
-    fit(&mut model, &first, &used, true, turns, full);
+    fit(&mut model, &first, &used, false, false, false, full);
+    fit(&mut model, &first, &used, true, turns, false, full);
     let second = consistent(measure(&model, &fine, &used, step(scale), scale, 1.0, full, ctx), &model, full);
     ctx.check()?;
     ctx.report("align", LABEL, 0.45);
+    tell("deuxièmes mesures", second.len());
     if second.len() >= 12 * used.len().max(4) {
-        fit(&mut model, &second, &used, true, turns, full);
+        fit(&mut model, &second, &used, true, turns, false, full);
     }
     let mut last = consistent(measure(&model, &fine, &used, step(scale), scale, 2.0, full, ctx), &model, full);
     ctx.check()?;
     report.fitted = quantiles(&last);
+    tell("troisièmes mesures", last.len());
     // the measures are not the same ones: a fit that is no better is not kept
     if report.fitted.0 > report.before.0 * 0.98 && report.fitted.1 > report.before.1 * 0.98 {
-        model = original;
-        last = first;
+        if tamed && hugin.lenses.iter().all(sane) {
+            model = hugin;
+            last = consistent(measure(&model, &fine, &used, step(scale), scale, 2.0, full, ctx), &model, full);
+        } else {
+            model = original;
+            last = first;
+        }
     }
     report.readout_ms = model.readout * 1000.0;
 
@@ -1141,10 +1241,12 @@ pub fn refine(pto: &mut Pto, images: &[PathBuf], used: &[usize], turning: Option
     ctx.report("align", LABEL, 0.55);
     for turn in 3..6 {
         elastic(&mut model, &last, full);
+        tell("élastique", last.len());
         ctx.check()?;
         let next = consistent(measure(&model, &fine, &used, step(scale) * 0.8, scale, turn as f64, full, ctx), &Model { ..model.clone() }, full);
         ctx.check()?;
         report.after = quantiles(&next);
+        tell("mesures", next.len());
         ctx.report("align", LABEL, 0.55 + 0.07 * (turn - 2) as f32);
         // the last measure only judges
         if turn < 5 {
@@ -1169,18 +1271,8 @@ pub fn refine(pto: &mut Pto, images: &[PathBuf], used: &[usize], turning: Option
         ctx.sub(0.76, 1.0).count("align", "Redressement des images…", k + 1, used.len(), "images");
     }
     report.changed = count.into_inner();
+    write(pto, &model);
     for (i, img) in pto.images_mut().into_iter().enumerate() {
-        let (y, p, r) = rot::to_hugin(&model.cams[i]);
-        for (k, v) in [("y", y), ("p", p), ("r", r)] {
-            if img.link(k).is_none() {
-                img.set_f64(k, v);
-            }
-        }
-        for (k, v) in ["v", "a", "b", "c", "d", "e"].iter().zip(model.lenses[model.lens[i]].p) {
-            if img.link(k).is_none() {
-                img.set_f64(k, v);
-            }
-        }
         if let Some(p) = &paths[i] {
             img.set_str("n", &p.to_string_lossy());
             let l = &model.lenses[model.lens[i]];
