@@ -119,9 +119,38 @@ fn file_name(p: &Path) -> String {
     p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// How many images cpfind should look at together, when it cannot tell: on
+/// Linux it counts the "core id" lines of /proc/cpuinfo, that ARM processors
+/// (phones) do not have, and falls back to one image at a time. Same rule as its
+/// own (all the cores but one), within the memory left. The matches do not
+/// depend on it.
+fn cpfind_threads(pto: &Pto, full_scale: bool) -> Option<usize> {
+    if !cfg!(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android"))) {
+        return None;
+    }
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let largest = (0..pto.image_count()).filter_map(|i| pto.image_size(i)).map(|(w, h)| w as u64 * h as u64).max().unwrap_or(0);
+    Some(threads_for(cores, largest, full_scale, crate::job::free_memory()))
+}
+
+fn threads_for(cores: usize, pixels: u64, full_scale: bool, free: Option<u64>) -> usize {
+    let wanted = if cores > 4 { cores - 1 } else { cores.max(1) };
+    // cpfind's own estimate: 50 bytes for each pixel it looks at (it halves the
+    // images); no more than half of the free memory, a phone closes
+    // the applications that take too much
+    let each = (if full_scale { pixels } else { pixels / 4 } * 50).max(1);
+    match free {
+        Some(free) => wanted.min((free / 2 / each).max(1) as usize),
+        None => wanted.min(2),
+    }
+}
+
 /// Runs cpfind, reporting progress from its "Analyzing image…" / "Found N matches" lines.
 fn run_cpfind(engine: &Engine, dir: &Path, extra: &[String], input: &str, output: &str, n_images: usize, ctx: &JobCtx) -> Result<()> {
     let mut a = extra.to_vec();
+    if let Some(n) = cpfind_threads(&Pto::load(&dir.join(input))?, extra.iter().any(|x| x == "--fullscale")) {
+        a.push(format!("--ncores={n}"));
+    }
     a.extend(args(&["-o", output, input]));
     // pairs to compare: known with --linearmatch, else guessed (n × 9 at most seen)
     let reach = extra.iter().find_map(|x| x.strip_prefix("--linearmatchlen=")).and_then(|v| v.parse::<usize>().ok());
@@ -851,6 +880,19 @@ pub fn info_of(pto: &Pto) -> Result<PanoInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn threads_of_cpfind_on_a_phone() {
+        let free = Some(5_120_000_000);
+        let (video, photo, huge) = (3840 * 2160, 4080 * 3060, 16320 * 12240);
+        assert_eq!(threads_for(8, video, false, free), 7);
+        assert_eq!(threads_for(8, photo, false, free), 7);
+        assert_eq!(threads_for(4, photo, false, free), 4);
+        assert_eq!(threads_for(8, photo, true, free), 4);
+        assert_eq!(threads_for(8, huge, false, free), 1);
+        assert_eq!(threads_for(8, huge, true, Some(1 << 30)), 1);
+        assert_eq!(threads_for(8, video, false, None), 2);
+    }
 
     #[test]
     fn projection_choice() {

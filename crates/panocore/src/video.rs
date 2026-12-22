@@ -294,6 +294,19 @@ fn stretches(track: &motion::Track, fps: f64) -> Vec<Option<usize>> {
     out
 }
 
+/// Threads for a decoder without graphics card. Each one works on a frame, but
+/// waits for those it is predicted from: with one thread for each core, as
+/// ffmpeg chooses, half of the cores have nothing to do. The pictures are the
+/// same; it takes more memory (about 60 MB for each thread in 4K).
+fn decoding_threads() -> Option<usize> {
+    if cfg!(any(windows, target_os = "macos")) {
+        return None;
+    }
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let roomy = crate::job::free_memory().is_some_and(|m| m > 3 << 30);
+    (cores >= 4 && roomy).then_some((cores * 3).min(16))
+}
+
 /// Decodes every `every`-th frame as a small grey picture: pixels, sharpness
 /// and time of each.
 #[allow(clippy::too_many_arguments)]
@@ -302,13 +315,17 @@ fn decode_small(engine: &Engine, path: &Path, range: TimeRange, w: usize, h: usi
     if hw {
         args.extend(["-hwaccel".into(), "auto".into()]);
     }
+    if let Some(n) = decoding_threads() {
+        args.extend(["-threads".into(), n.to_string()]);
+    }
     args.extend(range.ffmpeg_input_args());
     args.push("-i".into());
     args.push(path.to_string_lossy().into_owned());
     args.extend(range.ffmpeg_output_args());
     args.extend(["-an", "-sn", "-vf"].iter().map(|s| s.to_string()));
     // showinfo: the time of each frame, to extract the chosen ones by seeking
-    let scale = format!("showinfo,scale={w}:{h}:flags=area,format=gray");
+    // (after the reduction, without checksums: on whole 4K frames it costs a lot)
+    let scale = format!("scale={w}:{h}:flags=area,format=gray,showinfo=checksum=0");
     args.push(if every > 1 { format!("select='not(mod(n,{every}))',{scale}") } else { scale });
     args.extend(["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gray", "-"].iter().map(|s| s.to_string()));
     let mut child = engine.command("ffmpeg").args(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| anyhow!("impossible de lancer ffmpeg : {e}"))?;

@@ -41,6 +41,28 @@ async function touch(page, selector) {
   await sleep(150);
 }
 
+/** What another application shows: where the element with this text is. */
+function seen(pattern) {
+  sh("uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 || true");
+  const xml = sh("cat /sdcard/ui.xml");
+  for (const node of xml.match(/<node [^>]*>/g) ?? []) {
+    const label = [/ text="([^"]*)"/, / content-desc="([^"]*)"/].map((r) => node.match(r)?.[1] ?? "");
+    const b = node.match(/ bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/)?.slice(1).map(Number);
+    if (b && label.some((l) => pattern.test(l))) return [Math.round((b[0] + b[2]) / 2), Math.round((b[1] + b[3]) / 2)];
+  }
+  return null;
+}
+async function find(pattern, tries = 10) {
+  for (let i = 0; i < tries; i++) {
+    const at = seen(pattern);
+    if (at) return at;
+    // lower in the list, then back to its top
+    if (i > 2) sh(i % 6 < 4 ? "input swipe 540 1700 540 1000 300" : "input swipe 540 1000 540 2200 200");
+    await sleep(1200);
+  }
+  throw new Error(`rien a l'ecran comme ${pattern}`);
+}
+
 async function attach() {
   const [device] = await android.devices();
   const view = await device.webView({ pkg: PKG }, { timeout: 60000 });
@@ -169,6 +191,42 @@ try {
       return (100 * n) / (c.width * c.height);
     }, readFileSync(join(out, "rempli.png")).toString("base64"));
     check(black < 0.05, `pas de noir dans l'image remplie (${black.toFixed(3)} %)`);
+  }
+  // HEIC photos, chosen by hand in Android's own list
+  if (process.env.HEIC) {
+    const names = readdirSync(process.env.HEIC).filter((f) => f.endsWith(".heic")).sort();
+    sh("mkdir -p /sdcard/Pictures/Vacances");
+    for (const f of names) adb("push", join(process.env.HEIC, f), `/sdcard/Pictures/Vacances/${f}`);
+    sh("content call --uri content://media --method scan_volume --arg external_primary");
+    await sleep(3000);
+    sh("input keyevent KEYCODE_BACK");
+    await page.waitForSelector(".library li");
+    await touch(page, ".new");
+    await sleep(700);
+    await touch(page, '.sheet .menu button:has-text("Photos")');
+    await sleep(3000);
+    for (const [k, f] of names.entries()) {
+      const [x, y] = await find(new RegExp(`^${f.replace(".", "\\.")}`));
+      sh(k ? `input tap ${x} ${y}` : `input swipe ${x} ${y} ${x} ${y} 1200`);
+      await sleep(700);
+    }
+    shot("13-choix");
+    const [x, y] = await find(/^(select|open|s\u00e9lectionner|ouvrir)$/i, 3);
+    const t3 = Date.now();
+    sh(`input tap ${x} ${y}`);
+    await page.waitForSelector(".sources .go", { timeout: 120000 });
+    console.log(`${names.length} photos HEIC lues en ${Date.now() - t3} ms`);
+    await sleep(1500);
+    shot("14-heic");
+    const at = sh(`ls -td /data/data/${PKG}/cache/import/*/ | head -1`);
+    mkdirSync(join(out, "heic"), { recursive: true });
+    for (const f of sh(`ls ${at}`).split(/\s+/)) adb("pull", `${at}${f}`, join(out, "heic", f));
+    check(readdirSync(join(out, "heic")).length === names.length, "toutes les photos choisies sont la");
+    await touch(page, ".go");
+    await page.waitForSelector(".editor .pano", { timeout: 300000 });
+    await sleep(2000);
+    shot("15-panorama-heic");
+    check(!(await page.locator(".error").count()), "panorama de photos HEIC");
   }
   console.log(wrong ? `${wrong} verification(s) ratee(s)` : "TOUT EST BON");
   process.exit(wrong ? 1 : 0);

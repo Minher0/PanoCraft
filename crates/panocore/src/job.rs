@@ -119,9 +119,27 @@ impl JobCtx {
     }
 }
 
+/// Bytes of memory that can still be used, where the system tells it simply
+/// (Linux, Android).
+pub fn free_memory() -> Option<u64> {
+    available(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+fn available(meminfo: &str) -> Option<u64> {
+    let line = meminfo.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    line.split_whitespace().next()?.parse::<u64>().ok().map(|k| k * 1024)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_memory_of_a_phone() {
+        let free = super::available("MemTotal:       11800000 kB\nMemFree:          300000 kB\nMemAvailable:    5000000 kB\n");
+        assert_eq!(free, Some(5_120_000_000));
+        assert_eq!(super::available(""), None);
+    }
 
     #[test]
     fn progress_counts_and_never_goes_back() {

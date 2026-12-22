@@ -49,7 +49,7 @@
   {/if}
 </section>
 
-<div class="foot"><button class="btn primary large new" onclick={onnew} disabled={picking}><Icon name="plus" size={20} />Nouveau panorama</button></div>
+<div class="foot"><button class="btn primary large new" onclick={onnew} disabled={picking}>{#if picking}Lecture des fichiers…{:else}<Icon name="plus" size={20} />Nouveau panorama{/if}</button></div>
 
 {#if chosen}
   {@const p = chosen}

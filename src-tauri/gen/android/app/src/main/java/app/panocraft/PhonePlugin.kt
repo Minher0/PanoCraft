@@ -2,11 +2,13 @@ package app.panocraft
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
@@ -26,6 +28,8 @@ import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.io.File
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
 @InvokeArg
@@ -89,22 +93,35 @@ class PhonePlugin(private val activity: Activity) : Plugin(activity) {
 
   /** Copies what other applications lend: the engine reads files. */
   private fun bring(uris: List<Uri>, dir: File): List<File> {
-    val out = mutableListOf<File>()
-    for (uri in uris) {
-      dir.mkdirs()
-      var file = File(dir, nameOf(uri))
-      var k = 2
-      while (file.exists()) file = File(dir, "${file.nameWithoutExtension.substringBeforeLast(" (")} (${k++}).${file.extension}")
+    dir.mkdirs()
+    class Item(val uri: Uri, val modern: Boolean, val file: File)
+    val taken = mutableSetOf<String>()
+    val items = uris.map { uri ->
+      val name = File(nameOf(uri))
       val type = activity.contentResolver.getType(uri) ?: ""
-      val modern = type.contains("hei") || type.contains("avif") || type.contains("webp") || file.extension.lowercase() in listOf("heic", "heif", "avif", "webp")
-      if (modern) {
-        out.add(toJpeg(uri, File(dir, "${file.nameWithoutExtension}.jpg")))
-      } else {
-        activity.contentResolver.openInputStream(uri)!!.use { i -> file.outputStream().use { i.copyTo(it, 1 shl 20) } }
-        out.add(file)
-      }
+      val modern = type.contains("hei") || type.contains("avif") || type.contains("webp") || name.extension.lowercase() in listOf("heic", "heif", "avif", "webp")
+      val extension = if (modern) "jpg" else name.extension
+      val dot = if (extension.isEmpty()) "" else ".$extension"
+      var file = File(dir, name.nameWithoutExtension + dot)
+      var k = 2
+      while (!taken.add(file.name.lowercase())) file = File(dir, "${name.nameWithoutExtension} (${k++})$dot")
+      Item(uri, modern, file)
     }
-    return out
+    // a decoded photo takes up to 200 MB: a few together, if there is room
+    val memory = ActivityManager.MemoryInfo().also { activity.getSystemService(ActivityManager::class.java).getMemoryInfo(it) }
+    val pool = Executors.newFixedThreadPool(if (items.size > 1 && memory.availMem > 3L shl 30) 3 else 1)
+    try {
+      items.map { pool.submit { if (it.modern) toJpeg(it.uri, it.file) else copy(it.uri, it.file) } }.forEach { it.get() }
+    } catch (e: ExecutionException) {
+      throw e.cause ?: e
+    } finally {
+      pool.shutdownNow()
+    }
+    return items.map { it.file }
+  }
+
+  private fun copy(uri: Uri, file: File) {
+    activity.contentResolver.openInputStream(uri)!!.use { i -> file.outputStream().use { i.copyTo(it, 1 shl 20) } }
   }
 
   private fun nameOf(uri: Uri): String {
@@ -114,9 +131,16 @@ class PhonePlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   /** The engine does not read HEIC: same picture as a JPEG, which keeps the lens. */
-  private fun toJpeg(uri: Uri, file: File): File {
+  private fun toJpeg(uri: Uri, file: File) {
     val source = ImageDecoder.createSource(activity.contentResolver, uri)
-    val picture = ImageDecoder.decodeBitmap(source) { d, _, _ -> d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE }
+    val picture = ImageDecoder.decodeBitmap(source) { d, _, _ ->
+      d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+      // the panorama is written without a colour profile: the wider colours of
+      // recent phones would come out dull
+      d.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
+    }
+    // (HDR photos: no second picture hidden in the file)
+    if (Build.VERSION.SDK_INT >= 34) picture.gainmap = null
     file.outputStream().use { picture.compress(Bitmap.CompressFormat.JPEG, 97, it) }
     picture.recycle()
     activity.contentResolver.openInputStream(uri)?.use { i ->
@@ -130,7 +154,6 @@ class PhonePlugin(private val activity: Activity) : Plugin(activity) {
       )) from.getAttribute(tag)?.let { to.setAttribute(tag, it) }
       to.saveAttributes()
     }
-    return file
   }
 
   // --- results -----------------------------------------------------------------

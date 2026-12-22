@@ -125,11 +125,13 @@ jobs:
         timeout-minutes: 35
         env:
           AI: 1
+          HEIC: heic
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
-          python3 -m venv py && py/bin/pip -q install numpy pillow
+          python3 -m venv py && py/bin/pip -q install numpy pillow pillow-heif
           py/bin/python scripts/make_test_data.py testdata
+          py/bin/python scripts/heic_test.py make testdata/photos heic
           export PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$(ls -d $ANDROID_HOME/cmdline-tools/*/bin | tail -1):$PATH
           export ANDROID_AVD_HOME=$HOME/avd; mkdir -p "$ANDROID_AVD_HOME" out
           (yes || true) | sdkmanager --install emulator platform-tools "system-images;android-34;default;x86_64" >/dev/null
@@ -140,6 +142,7 @@ jobs:
           sleep 20 # the first start goes on for a while after "completed"
           npm install --no-save --no-audio --no-fund playwright-core
           node scripts/e2e_android.mjs panocraft-emulator.apk testdata/photos out
+          py/bin/python scripts/heic_test.py check testdata/photos out/heic
       - uses: actions/upload-artifact@v4
         if: always()
         with:
