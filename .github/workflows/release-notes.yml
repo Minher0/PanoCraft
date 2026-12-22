@@ -1,0 +1,36 @@
+# Rewrites the text of the releases already published from CHANGELOG.md.
+# Only started by hand (Actions › Notes des releases › Run workflow).
+# Installers, tags, dates and the « Latest » mark do not change.
+name: Notes des releases
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  notes:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rewrite the notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          latest=$(gh api "$repo/releases/latest" --jq .tag_name)
+          gh api "$repo/releases?per_page=100" --jq '.[] | select(.draft | not) | "\(.id) \(.tag_name)"' > releases.txt
+          while read -r id tag; do
+            if [ -f ".github/release-notes/$tag.md" ]; then
+              # a release that is not a version of the changelog
+              cp ".github/release-notes/$tag.md" notes.md
+            elif ! python3 scripts/release_notes.py "$tag" > notes.md; then
+              echo "$tag : pas dans le changelog, laissée telle quelle"
+              continue
+            fi
+            jq -n --rawfile body notes.md --arg last "$([ "$tag" = "$latest" ] && echo true || echo false)" \
+              '{body: $body, make_latest: $last}' > edit.json
+            gh api -X PATCH "$repo/releases/$id" --input edit.json --silent < /dev/null
+            echo "$tag : notes à jour"
+          done < releases.txt
