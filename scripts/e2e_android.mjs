@@ -247,7 +247,7 @@ try {
     // (adb blocks this process: the server needs its own turns, see `sleep`)
     const server = createServer((q, r) => r.end(q.url.endsWith(".apk") ? file : JSON.stringify(release))).listen(8765, "127.0.0.1");
     adb("reverse", "tcp:8765", "tcp:8765");
-    const version = () => sh(`dumpsys package ${PKG} | grep -m1 versionName`);
+    const version = () => sh(`dumpsys package ${PKG} | grep versionName`).split("\n")[0].trim();
     console.log("avant :", version());
     const before = sh(`ls /data/data/${PKG}/files/projets`);
     sh(`am force-stop ${PKG}`);
@@ -260,16 +260,30 @@ try {
     shot("16-mise-a-jour");
     await touch(page, ".update .install");
     // Android's own screens: this source must be allowed once, then it asks
-    let asked = 0;
-    for (let i = 0; i < 40 && !version().includes("9.0.0"); i++) {
+    let screens = 0, allowed = false, idle = 0;
+    for (let i = 0; i < 60 && !version().includes("9.0.0"); i++) {
       await sleep(1500);
-      const label = [/^allow from this source$/i, /^(update|install)$/i, /^settings$/i].map((r) => [r, seen(r)]).find(([, p]) => p);
-      if (!label) continue;
-      shot(`17-android-${++asked}`);
-      sh(`input tap ${label[1].join(" ")}`);
-      if (/allow/.test(label[0].source)) {
-        await sleep(1000);
+      const source = seen(/^allow from this source$/i);
+      if (source) {
+        shot(`17-android-${++screens}`);
+        if (!allowed) sh(`input tap ${source.join(" ")}`);
+        allowed = true;
+        await sleep(1500);
         sh("input keyevent KEYCODE_BACK");
+        continue;
+      }
+      const go = seen(/^(update|install)$/i) ?? (allowed ? null : seen(/^settings$/i));
+      if (go) {
+        shot(`17-android-${++screens}`);
+        sh(`input tap ${go.join(" ")}`);
+        idle = 0;
+      } else if (allowed && ++idle === 8) {
+        // Android may close an application whose permission changes: the file is
+        // already there, the button goes on from it
+        console.log("PanoCraft ferme par Android : relance");
+        sh(`am start -W -n ${PKG}/.MainActivity`);
+        page = await attach();
+        await touch(page, ".update .install");
       }
     }
     check(version().includes("9.0.0"), `mise a jour installee : ${version()}`);
