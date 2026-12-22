@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { NRect } from "./api";
 
-  let { disp, crop = $bindable(), fixed = false, onchange }: { disp: { x: number; y: number; w: number; h: number }; crop: NRect; fixed?: boolean; onchange: () => void } = $props();
+  let { disp, crop = $bindable(), fixed = false, zoom = 1, pinching = false, onchange }: { disp: { x: number; y: number; w: number; h: number }; crop: NRect; fixed?: boolean; zoom?: number; pinching?: boolean; onchange: () => void } = $props();
 
   type Handle = "move" | "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw";
   let active = $state.raw<{ h: Handle; sx: number; sy: number; start: NRect; id: number } | null>(null);
@@ -9,15 +9,15 @@
 
   function down(e: PointerEvent, h: Handle) {
     e.stopPropagation();
-    if (e.button !== 0 || fixed) return;
+    if (e.button !== 0 || fixed || pinching) return;
     active = { h, sx: e.clientX, sy: e.clientY, start: { ...crop }, id: e.pointerId };
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   }
 
   function move(e: PointerEvent) {
     if (!active || e.pointerId !== active.id) return;
-    const dx = (e.clientX - active.sx) / disp.w;
-    const dy = (e.clientY - active.sy) / disp.h;
+    const dx = (e.clientX - active.sx) / disp.w / zoom;
+    const dy = (e.clientY - active.sy) / disp.h / zoom;
     const s = active.start;
     let x0 = s.x, y0 = s.y, x1 = s.x + s.w, y1 = s.y + s.h;
     if (active.h === "move") {
@@ -32,6 +32,14 @@
     }
     crop = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
   }
+
+  // a second finger: the first one was not moving the frame after all
+  $effect(() => {
+    if (pinching && active) {
+      crop = active.start;
+      active = null;
+    }
+  });
 
   function up(e: PointerEvent) {
     if (!active || e.pointerId !== active.id) return;
@@ -121,6 +129,8 @@
     width: 32px;
     height: 32px;
     translate: -50% -50%;
+    /* the same size however close one looks */
+    scale: calc(1 / var(--z, 1));
     display: grid;
     place-items: center;
   }
@@ -131,6 +141,12 @@
     border-radius: 2px;
     filter: drop-shadow(0 0 1px var(--stage));
     transition: transform var(--motion-fast-spatial);
+  }
+  @media (pointer: coarse) {
+    .h {
+      width: 48px;
+      height: 48px;
+    }
   }
   .h:hover::after {
     transform: scale(1.15);

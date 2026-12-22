@@ -5,6 +5,9 @@
 //! progress through the `progress` event (with the number of its document) and
 //! can be interrupted with `cancel`.
 
+#[cfg(target_os = "android")]
+mod android;
+
 use panocore::align::PanoInfo;
 use panocore::crop::NRect;
 use panocore::engine::{Engine, ToolStatus};
@@ -97,18 +100,68 @@ fn wait_for<'a, T>(m: &'a Mutex<T>, why: &str, ctx: &JobCtx) -> anyhow::Result<M
     }
 }
 
+/// On a phone, a long job shows a notification: Android then lets it go on
+/// while another application, or nothing, is on screen. It leaves with the job.
+#[derive(Clone)]
+struct Notice {
+    #[cfg(target_os = "android")]
+    shown: Option<Arc<Shown>>,
+}
+
+#[cfg(target_os = "android")]
+struct Shown(Mutex<std::time::Instant>);
+
+#[cfg(target_os = "android")]
+impl Drop for Shown {
+    fn drop(&mut self) {
+        android::working(None);
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Notice {
+    fn new(heavy: bool) -> Notice {
+        if heavy {
+            android::working(Some(("PanoCraft", "Préparation…", 0.0)));
+        }
+        Notice { shown: heavy.then(|| Arc::new(Shown(Mutex::new(std::time::Instant::now())))) }
+    }
+
+    fn tell(&self, e: &ProgressEvent) {
+        let Some(shown) = &self.shown else { return };
+        let mut last = lock(&shown.0);
+        if last.elapsed().as_millis() > 1000 {
+            *last = std::time::Instant::now();
+            android::working(Some((&e.label, &e.detail, e.progress as f64)));
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+impl Notice {
+    fn new(_: bool) -> Notice {
+        Notice {}
+    }
+
+    fn tell(&self, _: &ProgressEvent) {}
+}
+
 const BUSY: &str = "En attente : un autre onglet utilise le moteur…";
 
 /// Runs `f` on a blocking thread, on the document `doc` (created if needed).
 async fn job<T: Send + 'static>(app: AppHandle, state: &Shared, doc: u32, heavy: bool, f: impl FnOnce(&AppState, &mut Work, &JobCtx) -> anyhow::Result<T> + Send + 'static) -> CmdResult<T> {
     let state = state.clone();
     let d = lock(&state.docs).entry(doc).or_default().clone();
+    let notice = Notice::new(heavy);
+    let told = notice.clone();
     let ctx = JobCtx::new(d.cancel.clone(), move |e| {
+        told.tell(e);
         let _ = app.emit("progress", DocProgress { doc, event: e.clone() });
     });
     tauri::async_runtime::spawn_blocking(move || {
         let mut work = lock(&d.work);
         d.cancel.store(false, Ordering::SeqCst);
+        let _notice = notice;
         let _turn = if heavy { Some(wait_for(&state.heavy, BUSY, &ctx)?) } else { None };
         f(&state, &mut work, &ctx)
     })
@@ -351,6 +404,10 @@ async fn save_project(app: AppHandle, state: State<'_, Shared>, doc: u32, path: 
         let project = work.project.as_ref().ok_or_else(|| anyhow::anyhow!("rien à enregistrer"))?;
         let thumbs: Vec<PathBuf> = summary.thumbs.iter().map(PathBuf::from).collect();
         file::save(project, work.preview.as_ref(), &thumbs, serde_json::json!({ "summary": summary, "state": ui }), &path, ctx)?;
+        #[cfg(target_os = "android")]
+        if let Some(p) = &work.preview {
+            let _ = android::keep_thumb(&path, p);
+        }
         Ok(text(&path))
     })
     .await
@@ -501,7 +558,13 @@ pub fn run() {
         }));
     }
     app = app.plugin(tauri_plugin_dialog::init()).plugin(tauri_plugin_opener::init());
+    #[cfg(target_os = "android")]
+    {
+        app = app.plugin(android::plugin());
+    }
     app.setup(|app| {
+        #[cfg(target_os = "android")]
+        android::prepare(app.handle())?;
         project::cleanup_old_projects(3);
         // previews live in the working folder, which may be outside the default asset scope
         let _ = app.asset_protocol_scope().allow_directory(project::work_root(), true);
@@ -509,6 +572,7 @@ pub fn run() {
         let state: Shared = Arc::new(AppState { engine: Engine::discover(), docs: Default::default(), lama: Mutex::new(None), heavy: Mutex::new(()), given: Mutex::new(given) });
         app.manage(state);
         // the window is dark until the page is there: not on a light desktop
+        #[cfg(desktop)]
         if let Some(w) = app.get_webview_window("main") {
             if matches!(w.theme(), Ok(tauri::Theme::Light)) {
                 let _ = w.set_background_color(Some(tauri::window::Color(0xec, 0xec, 0xef, 0xff)));
@@ -544,7 +608,23 @@ pub fn run() {
         open_project,
         close_doc,
         save_hugin_project,
-        cancel
+        cancel,
+        #[cfg(target_os = "android")]
+        android::pick_files,
+        #[cfg(target_os = "android")]
+        android::export_path,
+        #[cfg(target_os = "android")]
+        android::publish,
+        #[cfg(target_os = "android")]
+        android::show_file,
+        #[cfg(target_os = "android")]
+        android::leave,
+        #[cfg(target_os = "android")]
+        android::list_projects,
+        #[cfg(target_os = "android")]
+        android::project_path,
+        #[cfg(target_os = "android")]
+        android::delete_project
     ])
     .run(tauri::generate_context!())
     .expect("erreur au lancement de PanoCraft");

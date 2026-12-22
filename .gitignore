@@ -3,7 +3,8 @@
 /testdata
 node_modules/
 /ui/dist
-/src-tauri/gen
+/src-tauri/gen/*
+!/src-tauri/gen/android
 *.part
 .DS_Store
 /ui/public/demo

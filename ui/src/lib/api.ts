@@ -36,6 +36,7 @@ export interface View { projection: Projection; yaw: number; pitch: number; roll
 export interface FillPreview { path: string; crop: NRect; device: string }
 export interface ExportOptions { path: string; format: Format; jpeg_quality: number; scale: number; crop: NRect; fill: FillMode }
 export interface ExportResult { path: string; width: number; height: number; filled_pixels: number }
+export interface SavedProject { path: string; name: string; modified: number; size: number; thumb: string | null }
 export interface ProgressEvent { doc: number; stage: string; label: string; detail: string; progress: number; next: number; share: number }
 
 /** URL usable in <img>/<video> for a local file. */
@@ -84,6 +85,18 @@ export const api = {
   closeDoc: (doc: number) => invoke<void>("close_doc", { doc }),
   saveHuginProject: (doc: number, path: string) => invoke<void>("save_hugin_project", { doc, path }),
   cancel: (doc: number) => invoke<void>("cancel", { doc }),
+};
+
+/** Only on a phone (src-tauri/src/android.rs). */
+export const phoneApi = {
+  pick: (kind: "photos" | "video" | "project") => invoke<string[]>("pick_files", { kind }),
+  exportPath: (name: string) => invoke<string>("export_path", { name }),
+  publish: (path: string) => invoke<{ uri: string }>("publish", { path }),
+  show: (target: string, share: boolean) => invoke<void>("show_file", { target, share }),
+  projects: () => invoke<SavedProject[]>("list_projects"),
+  projectPath: (name: string) => invoke<string>("project_path", { name }),
+  deleteProject: (path: string) => invoke<void>("delete_project", { path }),
+  leave: () => invoke<void>("leave"),
 };
 
 // ---------------------------------------------------------------------------
@@ -163,6 +176,18 @@ async function mock(cmd: string, args?: Record<string, unknown>): Promise<unknow
     case "cancel":
       cancelled.add(doc);
       return;
+    case "pick_files":
+      return ["C:/Users/moi/Vidéos/plage.mp4"];
+    case "export_path":
+      return args!.name;
+    case "publish":
+      return { uri: "content://demo" };
+    case "project_path":
+      return `/projets/${args!.name}.panocraft`;
+    case "list_projects":
+      return new URLSearchParams(location.search).has("vide")
+        ? []
+        : ["Plage du soir", "Balcon", "Col enneigé"].map((name, i) => ({ path: `/projets/${name}.panocraft`, name, modified: Date.now() - i * 86400000 * 3, size: (i + 1) * 41e6, thumb: "/demo/preview.png" })) satisfies SavedProject[];
     default:
       return;
   }

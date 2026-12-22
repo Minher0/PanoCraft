@@ -132,6 +132,11 @@
     position: absolute;
     inset: 0 -7px;
   }
+  @media (pointer: coarse) {
+    .handle::before {
+      inset: -4px -16px;
+    }
+  }
   .handle::after {
     content: "";
     width: 2px;

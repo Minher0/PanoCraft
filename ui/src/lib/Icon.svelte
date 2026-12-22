@@ -10,9 +10,13 @@
     left: "M5.2 7.2A6 6 0 1 1 4 11M4.8 3.6v3.9h3.9",
     right: "M14.8 7.2A6 6 0 1 0 16 11M15.2 3.6v3.9h-3.9",
     check: "M4.5 10.5l3.7 3.7 7.3-8.2",
+    share: "M10 12.5v-9M6.8 6.2 10 3l3.2 3.2M5.5 9.5h-1a1 1 0 0 0-1 1V16a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1v-5.5a1 1 0 0 0-1-1h-1",
+    trash: "M3.8 5.5h12.4M8 5.5V3.8h4v1.7M5.3 5.5l.7 11h8l.7-11M8.4 8.6v5M11.6 8.6v5",
+    photos: "M3 5.5a1.5 1.5 0 0 1 1.5-1.5h11A1.5 1.5 0 0 1 17 5.500v9a1.5 1.5 0 0 1-1.5 1.500h-11A1.5 1.5 0 0 1 3 14.500zM3.3 14l3.7-4 3 3 2.5-2.5 4.2 4M12.7 7.600h.01",
+    video: "M2.8 6.300a1.5 1.5 0 0 1 1.5-1.500h6.900a1.5 1.5 0 0 1 1.5 1.500v7.400a1.5 1.5 0 0 1-1.5 1.500H4.300a1.5 1.5 0 0 1-1.5-1.500zM12.7 9l4.5-2.600v7.200L12.7 11",
     warn: "M10 3.6l7 12.3H3zM10 8.4v3.4M10 13.9v.1",
   };
-  export type IconName = keyof typeof PATHS | "play" | "pause";
+  export type IconName = keyof typeof PATHS | "play" | "pause" | "more";
 </script>
 
 <script lang="ts">
@@ -24,6 +28,8 @@
     <path class="solid" d="M7 5.2v9.6L14.8 10z" />
   {:else if name === "pause"}
     <path class="solid" d="M6.3 5.2h1.9v9.6H6.3zM11.8 5.2h1.9v9.6h-1.9z" />
+  {:else if name === "more"}
+    {#each [4.5, 10, 15.5] as x}<circle class="solid" cx={x} cy="10" r="0.7" />{/each}
   {:else}
     <path d={PATHS[name]} />
   {/if}

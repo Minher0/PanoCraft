@@ -5,7 +5,7 @@
   import Segmented from "./Segmented.svelte";
   import Slider from "./Slider.svelte";
 
-  let { edit, fullSize, busy, onExport, onHugin, onClose }: { edit: Edit; fullSize: [number, number]; busy: boolean; onExport: () => void; onHugin: () => void; onClose: () => void } = $props();
+  let { edit, fullSize, busy, bare = false, onExport, onHugin, onClose }: { bare?: boolean; edit: Edit; fullSize: [number, number]; busy: boolean; onExport: () => void; onHugin: () => void; onClose: () => void } = $props();
 
   const FORMATS: { id: Format; label: string; title: string }[] = [
     { id: "jpeg", label: "JPEG", title: "Léger, lu partout" },
@@ -19,6 +19,8 @@
 
   let panel: HTMLDivElement | undefined = $state();
   $effect(() => {
+    // in a sheet, which does all of this
+    if (bare) return;
     const before = document.activeElement as HTMLElement | null;
     panel?.querySelector<HTMLElement>("[role=radio][tabindex='0']")?.focus({ focusVisible: false } as FocusOptions);
     // a click anywhere else closes it (its own button does it by itself)
@@ -34,7 +36,7 @@
   });
 </script>
 
-<div class="panel glass" role="dialog" aria-labelledby="export-title" bind:this={panel}>
+<div class="panel" class:glass={!bare} class:bare role={bare ? undefined : "dialog"} aria-labelledby={bare ? undefined : "export-title"} bind:this={panel}>
   <h2 id="export-title">Exporter le panorama</h2>
   <div class="row">
     <span>Format</span>
@@ -49,8 +51,8 @@
     <p class="warn"><Icon name="warn" size={16} />Un JPEG ne dépasse pas 65 535 px de côté : réduisez la taille, ou choisissez PNG ou TIFF.</p>
   {/if}
   <div class="acts">
-    <button class="btn" onclick={onHugin} disabled={busy} title="Enregistrer un fichier .pto, à retoucher dans Hugin">Projet Hugin…</button>
-    <button class="btn primary" disabled={tooBig || busy} onclick={onExport}>Exporter…</button>
+    {#if !bare}<button class="btn" onclick={onHugin} disabled={busy} title="Enregistrer un fichier .pto, à retoucher dans Hugin">Projet Hugin…</button>{/if}
+    <button class="btn primary" disabled={tooBig || busy} class:large={bare} onclick={onExport}>{bare ? "Enregistrer dans la galerie" : "Exporter…"}</button>
   </div>
 </div>
 
@@ -62,8 +64,27 @@
     padding: var(--s-4);
     border-radius: var(--r-panel);
   }
+  .bare {
+    width: auto;
+    gap: var(--s-4);
+    padding: 0;
+  }
   h2 {
     font-size: 15px;
+  }
+  .bare h2 {
+    font-size: 19px;
+  }
+  .bare .acts {
+    display: grid;
+    justify-content: stretch;
+  }
+  @media (max-height: 499px) {
+    .bare {
+      grid-template-columns: 1fr 1fr;
+      gap: var(--s-2) var(--s-5);
+      align-items: center;
+    }
   }
   .row {
     display: flex;

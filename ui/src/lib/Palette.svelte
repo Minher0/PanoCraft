@@ -3,12 +3,13 @@
   // low, so the free room is above and below it, never at its sides. One line of
   // controls and one of explanations, whose height never changes.
   import type { Snippet } from "svelte";
-  let { controls, caption, progress = null, height = $bindable(0) }: { controls: Snippet; caption: Snippet; progress?: number | null; height?: number } = $props();
+  let { controls, caption, action, progress = null, height = $bindable(0) }: { controls: Snippet; caption: Snippet; action?: Snippet; progress?: number | null; height?: number } = $props();
 </script>
 
 <div class="palette glass" role="group" aria-label="Réglages" bind:offsetHeight={height}>
   <div class="controls">{@render controls()}</div>
   <div class="caption">{@render caption()}</div>
+  {#if action}<div class="action">{@render action()}</div>{/if}
   {#if progress !== null}
     <div class="run"><div style:transform="scaleX({Math.max(0.04, progress)})"></div></div>
   {/if}
@@ -18,8 +19,8 @@
   .palette {
     position: absolute;
     left: 50%;
-    bottom: var(--s-4);
-    width: min(900px, calc(100% - 32px));
+    bottom: calc(var(--s-4) + var(--safe-bottom));
+    width: min(900px, calc(100% - 32px - var(--safe-left) - var(--safe-right)));
     translate: -50% 0;
     padding: 10px 10px 8px;
     border-radius: var(--r-panel);
@@ -43,6 +44,69 @@
     color: var(--text-2);
     font-size: 12px;
     white-space: nowrap;
+  }
+  .action {
+    display: grid;
+    margin-top: 8px;
+  }
+  /* narrow: one row for each group, the whole width for all */
+  @media (max-width: 699px) {
+    .palette {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      bottom: calc(8px + var(--safe-bottom));
+      width: calc(100% - 16px);
+      padding: 10px;
+      border-radius: 26px;
+    }
+    /* its groups are then rows of the palette, which can set their order */
+    .controls {
+      display: contents;
+    }
+    .controls > :global(*) {
+      margin-left: 0;
+    }
+    .caption {
+      order: 2;
+      margin: 0;
+    }
+    .action {
+      order: 4;
+      margin: 0;
+    }
+    .controls > :global(.rule),
+    .controls > :global(.name) {
+      display: none;
+    }
+    .caption {
+      min-height: 34px;
+      white-space: normal;
+      font-size: 13px;
+      line-height: 1.3;
+    }
+  }
+  /* low (a phone on its side): a single row, the picture needs the rest */
+  @media (max-height: 499px) {
+    .palette {
+      display: flex;
+      align-items: center;
+      gap: var(--s-3);
+      bottom: calc(8px + var(--safe-bottom));
+      width: calc(100% - 24px - var(--safe-left) - var(--safe-right));
+      padding: 8px;
+    }
+    .controls {
+      flex: 1;
+      min-width: 0;
+      flex-wrap: nowrap;
+    }
+    .caption {
+      display: none;
+    }
+    .action {
+      margin: 0;
+    }
   }
   /* the work under way, along the top edge */
   .run {

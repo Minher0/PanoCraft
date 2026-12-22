@@ -60,6 +60,11 @@
   --s-7: 48px;
   /* height of the floating bar with its margins: content starts below it */
   --bar: 60px;
+  /* room taken by a phone's system bars and camera (lib/phone.svelte.ts) */
+  --safe-top: 0px;
+  --safe-right: 0px;
+  --safe-bottom: 0px;
+  --safe-left: 0px;
 
   /* type */
   --font: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
@@ -324,6 +329,31 @@ h3 {
 }
 .switch input:focus-visible {
   outline-offset: 2px;
+}
+
+/* --- fingers ------------------------------------------------------------- */
+.phone {
+  --bar: calc(60px + var(--safe-top));
+  -webkit-tap-highlight-color: transparent;
+}
+.phone body {
+  font-size: 15px;
+  overscroll-behavior: none;
+}
+@media (pointer: coarse) {
+  .btn {
+    min-height: 44px;
+  }
+  .btn.icon {
+    width: 44px;
+  }
+  .btn.large {
+    min-height: 50px;
+    font-size: 16px;
+  }
+  .switch {
+    min-height: 44px;
+  }
 }
 
 /* --- screens ------------------------------------------------------------- */

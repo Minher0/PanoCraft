@@ -3,10 +3,11 @@
   import { clock, fileName, LENSES, type Doc } from "./doc.svelte";
   import Icon from "./Icon.svelte";
   import Palette from "./Palette.svelte";
+  import { layout } from "./phone.svelte";
   import Segmented from "./Segmented.svelte";
   import Trim from "./Trim.svelte";
 
-  let { doc, visible }: { doc: Doc; visible: boolean } = $props();
+  let { doc, visible, onassemble }: { doc: Doc; visible: boolean; onassemble?: () => void } = $props();
 
   const sources = $derived(doc.sources as SourceSummary);
   const choices = $derived(doc.choices);
@@ -50,7 +51,7 @@
 
 </script>
 
-<section class="sources" style:--bottom="{bottom + 16}px">
+<section class="sources" style:--bottom="calc({bottom + 16}px + var(--safe-bottom))">
   {#if video}
     <div class="video">
       <div class="screen" style:--ratio={video.width / video.height}>
@@ -82,10 +83,14 @@
     </div>
   {/if}
 
-  <Palette bind:height={bottom}>
+  <!-- on a phone the next step is under the thumb -->
+  {#snippet assemble()}
+    <button class="btn primary large go" onclick={onassemble} disabled={sources.missing || !!doc.busy?.modal}>{doc.outcome ? "Assembler à nouveau" : "Assembler"}</button>
+  {/snippet}
+  <Palette bind:height={bottom} action={onassemble ? assemble : undefined}>
     {#snippet controls()}
       <span class="name">Objectif</span>
-      <Segmented label="Objectif" options={LENSES[sources.kind]} value={doc.lens.id} onpick={(id) => (choices.preset = id)} />
+      <Segmented fill={layout.narrow} label="Objectif" options={LENSES[sources.kind]} value={doc.lens.id} onpick={(id) => (choices.preset = id)} />
       {#if video}
         <label class="switch more" title="Pour les scènes difficiles et les mouvements rapides ; l'assemblage dure plus longtemps">
           <input type="checkbox" bind:checked={choices.dense} />
@@ -209,6 +214,28 @@
       transform: translateY(24px) scale(0.96);
     }
   }
+  @media (max-width: 699px) {
+    .cut {
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+    .film {
+      flex: 1 0 100%;
+    }
+    .play {
+      order: 1;
+    }
+    .span {
+      order: 2;
+      min-width: 0;
+    }
+    .photos {
+      padding-inline: 8px;
+    }
+    figure {
+      height: 110px;
+    }
+  }
   .name {
     padding-left: 6px;
     margin-right: -4px;
@@ -217,5 +244,13 @@
   .more {
     margin-left: auto;
     padding-right: 6px;
+  }
+  @media (max-width: 699px) {
+    .more {
+      justify-content: space-between;
+      flex-direction: row-reverse;
+      margin-left: 0;
+      padding: 0 6px;
+    }
   }
 </style>

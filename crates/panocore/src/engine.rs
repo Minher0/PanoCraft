@@ -56,6 +56,10 @@ impl Engine {
                 return Engine::from_dir(&c);
             }
         }
+        #[cfg(target_os = "android")]
+        if let Some(libs) = library_dir() {
+            return Engine { onnxruntime: Some(libs.join("libonnxruntime.so")).filter(|p| p.is_file()), ffmpeg_bin: Some(libs.clone()), hugin_bin: Some(libs) };
+        }
         // development setup: tools on PATH, ONNX Runtime given explicitly
         Engine { onnxruntime: std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from), ..Engine::default() }
     }
@@ -85,9 +89,13 @@ impl Engine {
     pub fn tool_path(&self, name: &str) -> PathBuf {
         let dir = if name == "ffmpeg" || name == "ffprobe" { &self.ffmpeg_bin } else { &self.hugin_bin };
         if let Some(d) = dir {
-            let p = d.join(Self::exe_name(name));
-            if p.is_file() {
-                return p;
+            // (in an Android application, programs can only be run from the
+            // folder of its libraries, under a library's name)
+            for file in [Self::exe_name(name), format!("lib{name}.so")] {
+                let p = d.join(file);
+                if p.is_file() {
+                    return p;
+                }
             }
         }
         PathBuf::from(Self::exe_name(name))
@@ -193,6 +201,19 @@ impl Engine {
         })?;
         Ok(out)
     }
+}
+
+/// Where Android unpacked the libraries of the application: the folder this
+/// very code was loaded from.
+#[cfg(target_os = "android")]
+pub fn library_dir() -> Option<PathBuf> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    maps.lines()
+        .filter_map(|l| l.find('/').map(|i| Path::new(&l[i..])))
+        .filter(|p| p.extension().is_some_and(|e| e == "so"))
+        .filter_map(Path::parent)
+        .find(|d| d.join("libcpfind.so").is_file())
+        .map(Path::to_path_buf)
 }
 
 fn wait_or_kill(child: &mut Child, ctx: &JobCtx) -> Result<std::process::ExitStatus> {

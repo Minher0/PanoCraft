@@ -87,41 +87,68 @@ jobs:
         with:
           targets: aarch64-linux-android,x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('src-tauri/gen/android/**/*.kts', 'src-tauri/gen/android/**/gradle-wrapper.properties') }}
       - uses: actions/download-artifact@v4
         with:
           pattern: android-engine-*
           path: engines
-      - name: APK
+      - run: npm ci
+        working-directory: ui
+      - name: Build, for the emulator then for phones
         run: |
-          export WORK=$PWD/android-work; mkdir -p "$WORK"
-          ln -s "$ANDROID_NDK_LATEST_HOME" "$WORK/android-ndk-runner"
-          for abi in arm64-v8a x86_64; do
+          export WORK=$PWD/android-work NDK_HOME=$ANDROID_NDK_LATEST_HOME
+          L=src-tauri/gen/android/app/src/main/jniLibs O=src-tauri/gen/android/app/build/outputs/apk/universal
+          for abi in x86_64 arm64-v8a; do
             mkdir -p "$WORK/$abi"; tar xf engines/android-engine-$abi/engine.tar -C "$WORK/$abi"
-            ABI=$abi android/app/build.sh "panocraft-essai-$abi.apk"
           done
+          ABI=x86_64 android/jni.sh
+          ui/node_modules/.bin/tauri android build --ci --debug --apk --target x86_64
+          cp $O/debug/*.apk panocraft-emulator.apk
+          rm -rf "$L"
+          ABI=arm64-v8a android/jni.sh
+          ui/node_modules/.bin/tauri android build --ci --apk --target aarch64
+          # signed for a trial only: the key is made here and forgotten
+          keytool -genkeypair -keystore essai.keystore -storepass panocraft -alias essai -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=PanoCraft essai"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/zipalign" -f -p 4 $O/release/*.apk aligned.apk
+          "$BT/apksigner" sign --ks essai.keystore --ks-pass pass:panocraft --out PanoCraft-android.apk aligned.apk
+          ls -la ./*.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: panocraft-essai-apk
-          path: panocraft-essai-arm64-v8a.apk
+          name: panocraft-android-apk
+          path: PanoCraft-android.apk
       - name: In an emulated Android
-        timeout-minutes: 25
+        timeout-minutes: 35
+        env:
+          AI: 1
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
-          sudo apt-get update >/dev/null; sudo apt-get install -y --no-install-recommends ffmpeg >/dev/null
           python3 -m venv py && py/bin/pip -q install numpy pillow
           py/bin/python scripts/make_test_data.py testdata
           export PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$(ls -d $ANDROID_HOME/cmdline-tools/*/bin | tail -1):$PATH
           export ANDROID_AVD_HOME=$HOME/avd; mkdir -p "$ANDROID_AVD_HOME" out
-          (yes || true) | sdkmanager --install emulator platform-tools "system-images;android-34;default;x86_64" >/dev/null
-          echo no | avdmanager create avd -n essai -k "system-images;android-34;default;x86_64" -d pixel_6
-          df -h / | tail -1; ls -la /dev/kvm; emulator -accel-check || true
-          nohup emulator -avd essai -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics -gpu swiftshader_indirect -memory 6144 -cores 4 -partition-size 6000 > out/emulator.log 2>&1 &
+          (yes || true) | sdkmanager --install emulator platform-tools "system-images;android-35;google_apis;x86_64" >/dev/null
+          echo no | avdmanager create avd -n essai -k "system-images;android-35;google_apis;x86_64" -d pixel_6
+          nohup emulator -avd essai -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics -gpu swiftshader_indirect -memory 8192 -cores 4 -partition-size 8000 > out/emulator.log 2>&1 &
           timeout 120 adb wait-for-device || { tail -40 out/emulator.log; exit 1; }
           timeout 300 adb shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done' || { tail -40 out/emulator.log; exit 1; }
-          android/app/try.sh panocraft-essai-x86_64.apk testdata/photos 0 1 out/photos
-          mkdir loop && cp testdata/video/loop360.mp4 loop/
-          android/app/try.sh panocraft-essai-x86_64.apk loop 1 0 out/video
+          npm install --no-save --no-audio --no-fund playwright-core
+          node scripts/e2e_android.mjs panocraft-emulator.apk testdata/photos out
       - uses: actions/upload-artifact@v4
         if: always()
         with:

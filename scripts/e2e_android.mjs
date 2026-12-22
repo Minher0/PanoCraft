@@ -1,0 +1,139 @@
+// Drives the real application in an Android emulator (or a rooted device) with
+// a debug build: node scripts/e2e_android.mjs app-debug.apk <photos> <out>
+import { _android as android } from "playwright-core";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const [apk, photos, out] = process.argv.slice(2);
+const PKG = "app.panocraft";
+mkdirSync(out, { recursive: true });
+const adb = (...a) => execFileSync("adb", a, { encoding: "utf8", maxBuffer: 1 << 28 });
+const sh = (c) => adb("shell", c).trim();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const shot = (name) => writeFileSync(join(out, `${name}.png`), execFileSync("adb", ["exec-out", "screencap", "-p"], { maxBuffer: 1 << 28 }));
+const check = (ok, what) => {
+  console.log(ok ? "ok   " : "ECHEC", what);
+  if (!ok) throw new Error(what);
+};
+
+async function attach() {
+  const [device] = await android.devices();
+  const view = await device.webView({ pkg: PKG }, { timeout: 60000 });
+  const page = await view.page();
+  page.setDefaultTimeout(60000);
+  page.on("pageerror", (e) => console.log("PAGE", e.message));
+  return page;
+}
+
+try {
+  adb("root");
+  await sleep(4000);
+  adb("wait-for-device");
+  adb("install", "-r", "-g", apk);
+  sh(`am start -W -n ${PKG}/.MainActivity`);
+  let page = await attach();
+  await page.waitForSelector(".library h1");
+  await sleep(1500);
+  shot("1-bibliotheque-vide");
+  console.log("ecran", await page.evaluate(() => [innerWidth, innerHeight, devicePixelRatio, getComputedStyle(document.documentElement).getPropertyValue("--safe-top"), navigator.userAgent.match(/Chrome\/\d+/)?.[0]].join(" ")));
+  check(!(await page.locator(".broken").count()), "moteur complet");
+
+  // files, as the picker leaves them
+  const dir = `/data/data/${PKG}/cache/import/test`;
+  sh(`mkdir -p ${dir}`);
+  for (const f of readdirSync(photos)) adb("push", join(photos, f), `${dir}/${f}`);
+  sh(`chown -R $(stat -c %u:%g /data/data/${PKG}) /data/data/${PKG}/cache/import && restorecon -R /data/data/${PKG}/cache/import`);
+  await page.tap(".new");
+  await sleep(700);
+  shot("2-nouveau");
+  await page.mouse.click(180, 60);
+  await sleep(600);
+  await page.evaluate((f) => window.__panocraftOpen(f), readdirSync(photos).map((f) => `${dir}/${f}`));
+  await page.waitForSelector(".sources .go");
+  await sleep(1200);
+  shot("3-photos");
+
+  // long job, with another application in front
+  const t0 = Date.now();
+  await page.tap(".go");
+  await page.waitForSelector(".card .what");
+  await sleep(2500);
+  shot("4-calcul");
+  sh("input keyevent KEYCODE_HOME");
+  await sleep(2500);
+  const note = sh("dumpsys notification --noredact | grep -A25 'pkg=app.panocraft' | grep -E 'android.title|android.progress=|android.text' | head -3");
+  console.log(note);
+  check(/android\.title/.test(note), "notification du travail en cours");
+  check(sh(`dumpsys activity services ${PKG}`).includes("isForeground=true"), "service au premier plan");
+  sh("cmd statusbar expand-notifications");
+  await sleep(1500);
+  shot("5-notification");
+  sh("cmd statusbar collapse");
+  sh("input keyevent KEYCODE_POWER"); // screen off
+  for (let i = 0; i < 120 && sh(`dumpsys activity services ${PKG}`).includes("isForeground=true"); i++) await sleep(1000);
+  console.log(`assemble ecran eteint en ${Math.round((Date.now() - t0) / 1000)} s`);
+  sh("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard");
+  sh(`am start -n ${PKG}/.MainActivity`);
+  await page.waitForSelector(".editor .pano");
+  await sleep(2500);
+  shot("6-editeur");
+  for (let i = 0; i < 30 && !sh(`ls /data/data/${PKG}/files/projets 2>/dev/null`); i++) await sleep(500);
+  check(sh(`ls /data/data/${PKG}/files/projets`).includes(".panocraft"), "projet garde tout seul");
+
+  // another projection
+  const picture = () => page.evaluate(() => getComputedStyle(document.querySelector(".pano")).getPropertyValue("--img"));
+  const before = await picture();
+  const t1 = Date.now();
+  await page.tap('[role=radio]:has-text("Panini")');
+  while ((await picture()) === before && Date.now() - t1 < 60000) await sleep(50);
+  console.log(`projection changee en ${Date.now() - t1} ms`);
+  await sleep(1500);
+  shot("7-panini");
+
+  // frame, export, gallery
+  await page.tap('[role=tab]:has-text("Recadrage")');
+  await sleep(1200);
+  shot("8-cadre");
+  await page.tap(".export");
+  await sleep(900);
+  shot("9-export");
+  await page.tap(".bare .primary");
+  await page.waitForSelector(".done", { timeout: 300000 });
+  await sleep(900);
+  shot("10-exporte");
+  const file = sh("ls /sdcard/Pictures/PanoCraft | head -1");
+  check(/\.jpg$/.test(file), `dans la galerie : ${file}`);
+  adb("pull", `/sdcard/Pictures/PanoCraft/${file}`, join(out, "panorama.jpg"));
+
+  // back to the library with the phone's own button, then open it again
+  sh("input keyevent KEYCODE_BACK");
+  await page.waitForSelector(".library li");
+  await sleep(1500);
+  shot("11-bibliotheque");
+  check(await page.evaluate(() => document.querySelector(".library img")?.naturalWidth > 100), "vignette du projet");
+  await page.tap(".library .open");
+  await page.waitForSelector(".editor .pano");
+  await sleep(1500);
+  check(!(await page.locator(".error").count()), "projet rouvert");
+
+  // filling by the AI model (200 MB the first time)
+  if (process.env.AI) {
+    await page.tap('[role=tab]:has-text("Recadrage")');
+    await page.tap('[role=radio]:has-text("Tout le contenu")');
+    const t2 = Date.now();
+    await page.waitForSelector("img.fill", { timeout: 900000 });
+    console.log(`rempli en ${Math.round((Date.now() - t2) / 1000)} s :`, await page.locator(".facts").innerText());
+    await sleep(800);
+    shot("12-ia");
+  }
+  console.log("TOUT EST BON");
+  process.exit(0);
+} catch (e) {
+  console.log("ECHEC", e.message);
+  try {
+    shot("echec");
+    console.log(adb("logcat", "-d", "-t", "400").split("\n").filter((l) => /panocraft|Tauri|chromium|AndroidRuntime|libc|DEBUG/i.test(l)).slice(-60).join("\n"));
+  } catch {}
+  process.exit(1);
+}

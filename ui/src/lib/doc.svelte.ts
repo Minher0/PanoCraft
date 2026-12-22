@@ -83,7 +83,8 @@ export class Doc {
   preview = $state.raw<Preview | null>(null);
   edit = $state<Edit | null>(null);
   fillPreview = $state.raw<FillPreview | null>(null);
-  lastExport = $state.raw<ExportResult | null>(null);
+  /** (`uri`: in the gallery of a phone) */
+  lastExport = $state.raw<(ExportResult & { uri?: string }) | null>(null);
   /** Project file, once saved. */
   path = $state<string | null>(null);
   /** Something would be lost by closing. */
@@ -201,9 +202,9 @@ export class Doc {
   }
 
   /** False when it failed (the reason is then in `error`). */
-  async save(path: string): Promise<boolean> {
+  async save(path: string, quiet = false): Promise<boolean> {
     const ui = { choices: $state.snapshot(this.choices), edit: $state.snapshot(this.edit) };
-    const p = await this.run("Enregistrement du projet…", () => api.saveProject(this.id, path, ui));
+    const p = await this.run("Enregistrement du projet…", () => api.saveProject(this.id, path, ui), { modal: !quiet });
     if (!p) return false;
     this.path = p;
     this.dirty = false;
