@@ -220,7 +220,7 @@ fn open_layer(path: &Path, c: &Canvas, left: i64, top: i64) -> Result<Option<Lay
             let line = ((y + r as i64) / q) as usize - gy;
             for i in a..b {
                 let v = rows.at((i as i64 - x) as usize, r);
-                let o = &mut sum[line * gw + i as usize / c.q - gx];
+                let o = &mut sum[line * gw + (i as usize / c.q - gx)];
                 o[0] += v[0];
                 o[1] += v[1];
                 o[2] += v[2];
@@ -334,7 +334,7 @@ const UNIT: f32 = 16.0;
 fn gap(a: &Thumb, b: &Thumb, x: usize, y: usize) -> f32 {
     let at = |t: &Thumb| -> Option<usize> {
         let (i, j) = (x.wrapping_sub(t.x), y.wrapping_sub(t.y));
-        (i < t.w && j < t.h).then_some(j * t.w + i).filter(|&k| t.px[k][3] > 0.5)
+        (i < t.w && j < t.h).then(|| j * t.w + i).filter(|&k| t.px[k][3] > 0.5)
     };
     let (Some(i), Some(j)) = (at(a), at(b)) else { return BLIND };
     let (p, q, r, s) = (&a.detail[i], &b.detail[j], &a.px[i], &b.px[j]);
@@ -354,7 +354,7 @@ impl Thumb {
         let mut t = Thumb { x, y, w, h, px: vec![[0.0; 4]; w * h], detail: vec![[0.0; 3]; w * h], price: vec![0.0; w * h] };
         let mut n = vec![0f32; w * h];
         for k in 0..self.w * self.h {
-            let o = ((self.y + k / self.w) / ROUGH - y) * w + (self.x + k % self.w) / ROUGH - x;
+            let o = ((self.y + k / self.w) / ROUGH - y) * w + ((self.x + k % self.w) / ROUGH - x);
             let (p, d) = (self.px[k], self.detail[k]);
             if p[3] > 0.0 {
                 n[o] += 1.0;
