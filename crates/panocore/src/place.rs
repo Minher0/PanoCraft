@@ -35,7 +35,7 @@ fn matches(pto: &Pto) -> Vec<Obs> {
             }
             let get = |k: &str| c.get_f64(k);
             let (a, b) = (get("n")? as usize, get("N")? as usize);
-            (a != b).then_some(Obs { a, b, pa: [get("x")? + 0.5, get("y")? + 0.5], pb: [get("X")? + 0.5, get("Y")? + 0.5], dir: [0.0; 3], off: 0.0 })
+            (a != b).then_some(Obs { a, b, pa: [get("x")? + 0.5, get("y")? + 0.5], pb: [get("X")? + 0.5, get("Y")? + 0.5], dir: [0.0; 3], off: 0.0, line: None })
         })
         .collect()
 }

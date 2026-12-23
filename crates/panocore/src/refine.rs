@@ -290,6 +290,13 @@ impl Grey {
 /// Side of the patches compared, pixels.
 const PATCH: usize = 64;
 
+/// What a patch shows, as a line.
+#[derive(Clone, Copy)]
+struct Edge {
+    across: [f32; 2],
+    much: f32,
+}
+
 struct Matcher {
     window: Vec<f32>,
     forward: Arc<dyn Fft<f32>>,
@@ -315,8 +322,10 @@ impl Matcher {
         }
     }
 
-    /// Spectrum of a patch; None when there is nothing to see in it.
-    fn spectrum(&self, g: &[f32]) -> Option<Vec<Complex32>> {
+    /// Spectrum of a patch; None when there is nothing to see in it. With it,
+    /// the direction its changes mostly go in, and how much so: 1 when all it
+    /// shows is a line (a horizon, a roof), seen across.
+    fn spectrum(&self, g: &[f32]) -> Option<(Vec<Complex32>, Edge)> {
         let mean = g.iter().sum::<f32>() / g.len() as f32;
         let mut b: Vec<Complex32> = g.iter().zip(&self.window).map(|(v, w)| Complex32::new((v - mean) * w, 0.0)).collect();
         let power = b.iter().map(|c| c.re * c.re).sum::<f32>() / g.len() as f32;
@@ -326,11 +335,76 @@ impl Matcher {
         Self::transform(&self.forward, &mut b);
         // the mean, and slopes of light, say nothing of the place
         b[0] = Complex32::default();
-        Some(b)
+        // the broad shapes only: waves and leaves have no say
+        const SIDE: usize = PATCH / 4;
+        let mut broad = [0f32; SIDE * SIDE];
+        for (k, v) in g.iter().enumerate() {
+            broad[k / PATCH / 4 * SIDE + k % PATCH / 4] += v / 16.0;
+        }
+        let (mut xx, mut xy, mut yy) = (0f32, 0f32, 0f32);
+        for y in 1..SIDE - 1 {
+            for x in 1..SIDE - 1 {
+                let k = y * SIDE + x;
+                let w = self.window[(4 * y + 2) * PATCH + 4 * x + 2];
+                let (dx, dy) = ((broad[k + 1] - broad[k - 1]) * w, (broad[k + SIDE] - broad[k - SIDE]) * w);
+                xx += dx * dx;
+                xy += dx * dy;
+                yy += dy * dy;
+            }
+        }
+        let spread = ((xx - yy).powi(2) + 4.0 * xy * xy).sqrt();
+        let t = 0.5 * (2.0 * xy).atan2(xx - yy);
+        Some((b, Edge { across: [t.cos(), t.sin()], much: spread / (xx + yy).max(1e-6) }))
     }
 
-    /// How far (pixels) what `a` shows is in `b`, and how sure that is (0 to 1).
-    fn shift(&self, a: &[Complex32], b: &[Complex32]) -> Option<([f64; 2], f32)> {
+    /// Same as [`Matcher::shift`] between two patches that show a line, `n`
+    /// across it: how far it moved that way. Works on their mean profiles across
+    /// the line, where glitter and grain fade away.
+    fn across_line(&self, a: &[f32], b: &[f32], n: [f32; 2]) -> Option<f64> {
+        const R: usize = 30;
+        const REACH: isize = 24;
+        let profile = |g: &[f32]| -> Option<Vec<f32>> {
+            let mut p = vec![[0f32; 2]; 2 * R + 2];
+            for (k, v) in g.iter().enumerate() {
+                let (x, y) = ((k % PATCH) as f32 - 31.5, (k / PATCH) as f32 - 31.5);
+                let (s, t) = (x * n[0] + y * n[1] + R as f32, y * n[0] - x * n[1]);
+                if t.abs() > 22.0 || !(0.0..2.0 * R as f32).contains(&s) {
+                    continue;
+                }
+                let u = s.fract();
+                for (i, w) in [(s as usize, 1.0 - u), (s as usize + 1, u)] {
+                    p[i][0] += w * v;
+                    p[i][1] += w;
+                }
+            }
+            let p: Vec<f32> = p[..=2 * R].iter().map(|v| (v[1] > 4.0).then(|| v[0] / v[1])).collect::<Option<_>>()?;
+            Some((0..p.len()).map(|i| p[(i + 1).min(2 * R)] - p[i.saturating_sub(1)]).collect())
+        };
+        let (a, b) = (profile(a)?, profile(b)?);
+        let alike = |k: isize| -> f32 {
+            let (mut ab, mut aa, mut bb) = (0f32, 0f32, 0f32);
+            for i in 0..a.len() as isize {
+                if (0..b.len() as isize).contains(&(i + k)) {
+                    let (u, v) = (a[i as usize], b[(i + k) as usize]);
+                    ab += u * v;
+                    aa += u * u;
+                    bb += v * v;
+                }
+            }
+            // (all of what each one shows, not only the part in common)
+            ab / (aa.max(0.7 * a.iter().map(|v| v * v).sum::<f32>()) * bb.max(0.7 * b.iter().map(|v| v * v).sum::<f32>())).sqrt().max(1e-6)
+        };
+        let v: Vec<f32> = (-REACH..=REACH).map(alike).collect();
+        let k = (0..v.len()).max_by(|&i, &j| v[i].total_cmp(&v[j]))?;
+        let second = v.iter().enumerate().filter(|(i, _)| i.abs_diff(k) > 4).map(|(_, &v)| v).fold(0.0, f32::max);
+        if k == 0 || k + 1 == v.len() || v[k] < 0.75 || second > 0.6 * v[k] {
+            return None;
+        }
+        let d = v[k - 1] - 2.0 * v[k] + v[k + 1];
+        let sub = if d < -1e-9 { (0.5 * (v[k - 1] - v[k + 1]) / d).clamp(-0.5, 0.5) } else { 0.0 };
+        Some((k as isize - REACH) as f64 + sub as f64)
+    }
+    fn correlation(&self, a: &[Complex32], b: &[Complex32]) -> (Vec<Complex32>, f32) {
         // between a plain correlation and one of the phases alone: sharp, and
         // not at the mercy of the noise
         let mut whole = 0f32;
@@ -349,6 +423,12 @@ impl Matcher {
             })
             .collect();
         Self::transform(&self.back, &mut c);
+        (c, whole)
+    }
+
+    /// How far (pixels) what `a` shows is in `b`, and how sure that is (0 to 1).
+    fn shift(&self, a: &[Complex32], b: &[Complex32]) -> Option<([f64; 2], f32)> {
+        let (c, whole) = self.correlation(a, b);
         const N: isize = PATCH as isize;
         let at = |x: isize, y: isize| c[(y.rem_euclid(N) * N + x.rem_euclid(N)) as usize].re;
         let k = (0..c.len()).max_by(|&i, &j| c[i].re.total_cmp(&c[j].re))?;
@@ -387,6 +467,28 @@ pub(crate) struct Obs {
     pub dir: V3,
     /// Disagreement at the time of the measure, original pixels.
     pub off: f64,
+    /// Only a line is seen there: the disagreement is known in this direction,
+    /// across it, and in no other.
+    pub line: Option<V3>,
+}
+
+impl Obs {
+    /// Two directions across the one looked at to count the disagreement in, and
+    /// whether the second one is worth anything.
+    fn axes(&self, d: V3) -> (V3, V3, f64) {
+        match self.line {
+            None => { let (a, b) = across(d); (a, b, 1.0) }
+            Some(n) => {
+                let a = rot::normalize(rot::sub(n, rot::scale(d, rot::dot(n, d))));
+                (a, rot::cross(d, a), 0.0)
+            }
+        }
+    }
+
+    /// Part of a disagreement that counts.
+    fn part(&self, gap: V3) -> f64 {
+        self.line.map_or_else(|| rot::norm(gap), |n| rot::dot(gap, n).abs())
+    }
 }
 
 /// Two axes across a direction.
@@ -436,7 +538,7 @@ fn measure(model: &Model, grey: &[Grey], used: &[usize], step: f64, scale: f64, 
             seen.sort_by(|a, b| a.0.total_cmp(&b.0));
             let (right, down) = across(dir);
             let half = PATCH as f64 / 2.0 - 0.5;
-            let mut patches: Vec<(usize, Vec<Complex32>)> = Vec::new();
+            let mut patches: Vec<(usize, Vec<Complex32>, Edge, Vec<f32>)> = Vec::new();
             'pictures: for (_, i) in seen {
                 if patches.len() == 6 {
                     break;
@@ -464,20 +566,37 @@ fn measure(model: &Model, grey: &[Grey], used: &[usize], step: f64, scale: f64, 
                         g.push(v);
                     }
                 }
-                if let Some(s) = matcher.spectrum(&g) {
-                    patches.push((i, s));
+                if let Some((s, line)) = matcher.spectrum(&g) {
+                    patches.push((i, s, line, g));
                 }
             }
             for x in 0..patches.len() {
                 for y in x + 1..patches.len() {
-                    let ((a, sa), (b, sb)) = (&patches[x], &patches[y]);
-                    let Some((d, sure)) = matcher.shift(sa, sb) else { continue };
-                    if sure < 0.22 || d[0].hypot(d[1]) > PATCH as f64 * 0.36 {
+                    let ((a, sa, la, ga), (b, sb, lb, gb)) = (&patches[x], &patches[y]);
+                    // a clear line in one of them (it may be broken by glitter in
+                    // the other): only what is across it is known
+                    let main = if la.much > lb.much { la } else { lb };
+                    let same = (la.across[0] * lb.across[0] + la.across[1] * lb.across[1]).abs();
+                    let (d, line) = if main.much > 0.85 {
+                        if same < if la.much.min(lb.much) > 0.4 { 0.97 } else { 0.0 } {
+                            continue;
+                        }
+                        let Some(s) = matcher.across_line(ga, gb, main.across) else { continue };
+                        let n = main.across.map(|v| v as f64);
+                        ([s * n[0], s * n[1]], Some(rot::add(rot::scale(right, n[0]), rot::scale(down, n[1]))))
+                    } else {
+                        let Some((d, sure)) = matcher.shift(sa, sb) else { continue };
+                        if sure < 0.22 {
+                            continue;
+                        }
+                        (d, None)
+                    };
+                    if d[0].hypot(d[1]) > PATCH as f64 * 0.36 {
                         continue;
                     }
                     let to = rot::add(dir, rot::add(rot::scale(right, d[0] / scale), rot::scale(down, d[1] / scale)));
                     let (Some(pa), Some(pb)) = (model.project(*a, dir), model.project(*b, to)) else { continue };
-                    out.push(Obs { a: *a, b: *b, pa, pb, dir, off: d[0].hypot(d[1]) / scale * full });
+                    out.push(Obs { a: *a, b: *b, pa, pb, dir, off: d[0].hypot(d[1]) / scale * full, line });
                 }
             }
             out
@@ -505,21 +624,23 @@ fn consistent(obs: Vec<Obs>, model: &Model, full: f64) -> Vec<Obs> {
         .map(|k| {
             let o = &obs[k];
             let mates = &pairs[&(o.a.min(o.b), o.a.max(o.b))];
-            let mut near: Vec<(f64, usize)> = mates.iter().filter(|&&j| j != k).map(|&j| (-rot::dot(o.dir, obs[j].dir), j)).collect();
+            let mut near: Vec<(f64, usize)> = mates.iter().filter(|&&j| j != k && (obs[j].line.is_none() || o.line.zip(obs[j].line).is_some_and(|(n, m)| rot::dot(n, m).abs() > 0.8))).map(|&j| (-rot::dot(o.dir, obs[j].dir), j)).collect();
             if near.len() < 3 {
                 return false;
             }
             near.sort_by(|a, b| a.0.total_cmp(&b.0));
             near.truncate(8);
+            // (all in the only direction that is known, for a line)
+            let gap = |j: usize| obs[k].line.map_or(gap[j], |n| rot::scale(n, rot::dot(gap[j], n)));
             let mut mid = [0.0; 3];
             for (c, m) in mid.iter_mut().enumerate() {
-                let mut v: Vec<f64> = near.iter().map(|n| gap[n.1][c]).collect();
+                let mut v: Vec<f64> = near.iter().map(|n| gap(n.1)[c]).collect();
                 v.sort_by(f64::total_cmp);
                 *m = v[v.len() / 2];
             }
-            let mut spread: Vec<f64> = near.iter().map(|n| rot::norm(rot::sub(gap[n.1], mid))).collect();
+            let mut spread: Vec<f64> = near.iter().map(|n| rot::norm(rot::sub(gap(n.1), mid))).collect();
             spread.sort_by(f64::total_cmp);
-            rot::norm(rot::sub(gap[k], mid)) < (3.0 * spread[spread.len() / 2]).clamp(2.5, 14.0)
+            rot::norm(rot::sub(gap(k), mid)) < (3.0 * spread[spread.len() / 2]).clamp(2.5, 14.0)
         })
         .collect();
     obs.into_iter().zip(keep).filter(|o| o.1).map(|o| o.0).collect()
@@ -583,17 +704,22 @@ pub(crate) fn fit(model: &mut Model, obs: &[Obs], used: &[usize], with_lens: boo
         }
         rot::normalize(rot::apply(&rot::transpose(&base.cams[i]), v))
     };
-    let error = |m: &Model, o: &Obs| -> f64 { full * rot::norm(rot::sub(m.unproject(o.a, o.pa), m.unproject(o.b, o.pb))) };
+    let error = |m: &Model, o: &Obs| -> f64 { full * o.part(rot::sub(m.unproject(o.a, o.pa), m.unproject(o.b, o.pb))) };
     let cost = |m: &Model, s: f64| -> f64 {
         let data: f64 = obs.par_iter().map(|o| (1.0 + (error(m, o) / s).powi(2)).ln() * s * s).sum();
         data + prior(m, &start, with_readout, guessed)
     };
     let mut damping = 1e-3;
     let mut errors: Vec<f64> = obs.par_iter().map(|o| error(model, o)).collect();
-    for round in 0..14 {
+    // measures far from the others are listened to at first, less and less then:
+    // a picture out of place comes back, a wrong measure is forgotten
+    let mut wide = f64::INFINITY;
+    for round in 0..18 {
         let mut e = errors.clone();
         e.sort_by(f64::total_cmp);
-        let s = (1.5 * e[e.len() / 2]).max(1.0);
+        let usual = (1.5 * e[e.len() / 2]).max(1.0);
+        wide = (0.55 * wide).min(0.7 * e[(e.len() - 1) * 199 / 200]);
+        let s = usual.max(wide);
         // the changed models, once for all the measures
         let shared: Vec<(usize, Model, f64)> = (0..nl * LENS + 1)
             .filter(|&k| if k == nl * LENS { with_readout } else { with_lens })
@@ -605,8 +731,8 @@ pub(crate) fn fit(model: &mut Model, obs: &[Obs], used: &[usize], with_lens: boo
             .fold(zero, |(mut h, mut g), part| {
                 for o in part {
                     let (da, db) = (model.unproject(o.a, o.pa), model.unproject(o.b, o.pb));
-                    let (e1, e2) = across(rot::normalize(rot::add(da, db)));
-                    let on = |v: V3| [full * rot::dot(v, e1), full * rot::dot(v, e2)];
+                    let (e1, e2, k2) = o.axes(rot::normalize(rot::add(da, db)));
+                    let on = |v: V3| [full * rot::dot(v, e1), full * k2 * rot::dot(v, e2)];
                     let r = on(rot::sub(da, db));
                     let w = 1.0 / (1.0 + (r[0] * r[0] + r[1] * r[1]) / (s * s));
                     let mut j: Vec<(usize, [f64; 2])> = Vec::with_capacity(20);
@@ -699,6 +825,9 @@ pub(crate) fn fit(model: &mut Model, obs: &[Obs], used: &[usize], with_lens: boo
         let after: Vec<f64> = obs.par_iter().map(|o| error(model, o)).collect();
         let change = after.iter().zip(&errors).map(|(a, b)| (a - b).abs()).sum::<f64>() / after.len().max(1) as f64;
         errors = after;
+        if s > usual {
+            continue;
+        }
         if !better || (round > 2 && change < 0.004) {
             break;
         }
@@ -795,8 +924,8 @@ fn elastic(model: &mut Model, obs: &[Obs], full: f64) {
         .par_iter()
         .map(|o| {
             let (da, db) = (model.unproject(o.a, o.pa), model.unproject(o.b, o.pb));
-            let (e1, e2) = across(rot::normalize(rot::add(da, db)));
-            let on = |v: V3| [full * rot::dot(v, e1), full * rot::dot(v, e2)];
+            let (e1, e2, k2) = o.axes(rot::normalize(rot::add(da, db)));
+            let on = |v: V3| [full * rot::dot(v, e1), full * k2 * rot::dot(v, e2)];
             let slope = |i: usize, p: [f64; 2]| {
                 let x = on(rot::sub(model.unproject(i, [p[0] + 0.5, p[1]]), model.unproject(i, [p[0] - 0.5, p[1]])));
                 let y = on(rot::sub(model.unproject(i, [p[0], p[1] + 0.5]), model.unproject(i, [p[0], p[1] - 0.5])));
@@ -1235,6 +1364,34 @@ pub fn refine(pto: &mut Pto, images: &[PathBuf], used: &[usize], turning: Option
     let step = |s: f64| 0.8 * PATCH as f64 / s * (side as f64 / 1200.0).clamp(0.45, 1.0);
     let (rough, rough_scale) = if side >= 1200 { (&coarse, scale / 2.0) } else { (&fine, scale) };
 
+    // --- pictures far from their place (a sea that nothing links to the rest,
+    // a drone's compass): from afar first
+    let hugin = if tamed { hugin } else { model.clone() };
+    {
+        let far: Vec<Grey> = rough.iter().map(Grey::half).collect();
+        let (s, dense) = (rough_scale / 2.0, 0.45);
+        let look = |m: &Model| consistent(measure(m, &far, &used, step(s) * dense, s, 0.0, full, ctx), m, full);
+        let seen = look(&model);
+        ctx.check()?;
+        if seen.len() >= 8 * used.len().max(4) && quantiles(&seen).1 > 4.0 / s * full {
+            let mut moved = model.clone();
+            fit(&mut moved, &seen, &used, false, false, false, full);
+            let after = quantiles(&look(&moved));
+            tell("vues de loin", seen.len());
+            if after.1 < quantiles(&seen).1 {
+                model = moved;
+            }
+        }
+    }
+
+    // (to follow one picture: how far it is from each of the others)
+    let follow = |what: &str, set: &[Obs]| {
+        let Some(i) = std::env::var("PANOCRAFT_IMAGE").ok().and_then(|v| v.parse::<usize>().ok()) else { return };
+        let mut by: std::collections::BTreeMap<usize, Vec<f64>> = Default::default();
+        set.iter().filter(|o| o.a == i || o.b == i).for_each(|o| by.entry(o.a + o.b - i).or_default().push(o.off));
+        let text: Vec<String> = by.into_iter().map(|(k, mut v)| { v.sort_by(f64::total_cmp); format!("{k}: {} à {:.1}/{:.1}", v.len(), v[v.len() / 2], v[v.len() - 1]) }).collect();
+        eprintln!("  {i} {what} : {}", text.join(", "));
+    };
     // --- lens, sensor, orientations
     let first = consistent(measure(&model, rough, &used, step(rough_scale) * 0.7, rough_scale, 0.0, full, ctx), &model, full);
     ctx.check()?;
@@ -1243,10 +1400,11 @@ pub fn refine(pto: &mut Pto, images: &[PathBuf], used: &[usize], turning: Option
         return Ok((report, none));
     }
     report.before = quantiles(&first);
-    if tamed && hugin.lenses.iter().all(sane) {
+    if hugin.lenses.iter().all(sane) {
         report.before = quantiles(&consistent(measure(&hugin, rough, &used, step(rough_scale) * 0.7, rough_scale, 0.0, full, ctx), &hugin, full));
     }
     tell("premières mesures", first.len());
+    follow("d'abord", &first);
     let original = model.clone();
     ctx.report("align", LABEL, 0.3);
     fit(&mut model, &first, &used, false, false, false, full);
@@ -1262,9 +1420,10 @@ pub fn refine(pto: &mut Pto, images: &[PathBuf], used: &[usize], turning: Option
     ctx.check()?;
     report.fitted = quantiles(&last);
     tell("troisièmes mesures", last.len());
+    follow("ajusté", &last);
     // the measures are not the same ones: a fit that is no better is not kept
     if report.fitted.0 > report.before.0 * 0.98 && report.fitted.1 > report.before.1 * 0.98 {
-        if tamed && hugin.lenses.iter().all(sane) {
+        if hugin.lenses.iter().all(sane) {
             model = hugin;
             last = consistent(measure(&model, &fine, &used, step(scale), scale, 2.0, full, ctx), &model, full);
         } else {
@@ -1276,7 +1435,18 @@ pub fn refine(pto: &mut Pto, images: &[PathBuf], used: &[usize], turning: Option
 
     // --- what no lens and no orientation explains
     ctx.report("align", LABEL, 0.55);
-    for turn in 3..6 {
+    {
+        // pairs only seen agreeing from further away
+        let mut close: std::collections::HashMap<(usize, usize), usize> = Default::default();
+        last.iter().for_each(|o| *close.entry((o.a.min(o.b), o.a.max(o.b))).or_default() += 1);
+        let wide = consistent(measure(&model, rough, &used, step(rough_scale) * 0.7, rough_scale, 0.5, full, ctx), &model, full);
+        follow("de loin", &wide);
+        last.extend(wide.into_iter().filter(|o| close.get(&(o.a.min(o.b), o.a.max(o.b))).copied().unwrap_or(0) < 5));
+        ctx.check()?;
+    }
+    let mut turn = 2;
+    loop {
+        turn += 1;
         elastic(&mut model, &last, full);
         tell("élastique", last.len());
         ctx.check()?;
@@ -1284,11 +1454,20 @@ pub fn refine(pto: &mut Pto, images: &[PathBuf], used: &[usize], turning: Option
         ctx.check()?;
         report.after = quantiles(&next);
         tell("mesures", next.len());
-        ctx.report("align", LABEL, 0.55 + 0.07 * (turn - 2) as f32);
+        follow("ensuite", &next);
+        ctx.report("align", LABEL, 0.55 + 0.035 * (turn - 2) as f32);
+        // pictures still apart somewhere (what is far off comes back by steps)
+        let mut pairs: std::collections::HashMap<(usize, usize), Vec<f64>> = Default::default();
+        next.iter().for_each(|o| pairs.entry((o.a.min(o.b), o.a.max(o.b))).or_default().push(o.off));
+        let apart = pairs.into_values().filter(|v| v.len() >= 4).any(|mut v| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2] > 2.0 * full / scale
+        });
         // the last measure only judges
-        if turn < 5 {
-            last.extend(next);
+        if turn == 8 || (turn >= 5 && !apart) {
+            break;
         }
+        last.extend(next);
     }
 
     // --- the pictures, straightened
