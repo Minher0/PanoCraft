@@ -1,5 +1,5 @@
-//! Rendering: nona (remap) + enblend/verdandi (blend), and reading the result
-//! back into a full-canvas RGBA image.
+//! Rendering: nona (remap), then [`crate::merge`] (seams and blending). enblend
+//! and verdandi, which did it until 0.5, remain as ways out should it fail.
 
 use crate::blend;
 use crate::engine::Engine;
@@ -52,7 +52,7 @@ pub fn render(engine: &Engine, job: &RenderJob, ctx: &JobCtx) -> Result<Canvas> 
     let crop = pto.crop().unwrap_or(CropLrtb { left: 0, right: cw as i64, top: 0, bottom: ch as i64 });
 
     // nona: one remapped layer per image
-    let w_project = if job.blender == Blender::Fast { 0.7 } else { 0.22 };
+    let w_project = 0.7;
     project_images(engine, job.dir, &pto, job.images, &ctx.sub(0.0, w_project))?;
     let layers = layers(job.dir)?;
     if layers.is_empty() {

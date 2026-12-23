@@ -6,6 +6,27 @@ Les changements à venir s'écrivent sous « Non publié » ; `scripts/bump-vers
 
 ## [Non publié]
 
+## [0.6.0] - 2026-12-23
+
+L'assemblage est refait en profondeur, sur Windows et sur Android : les images s'accordent maintenant au pixel près, les raccords ne se voient presque plus et le panorama est plus net.
+
+### Améliorations
+
+- **Les images s'emboîtent au pixel près.** PanoCraft compare les images partout où elles se recouvrent et corrige ce qui les séparait : la déformation de l'objectif, l'image penchée par un drone ou un téléphone qui tourne vite, et le décalage de ce qui est proche. Routes, barrages, sapins et bâtiments ne se cassent plus aux jonctions.
+- **Des raccords invisibles.** Les coutures passent là où les images sont identiques et contournent ce qui a bougé : un passant n'est plus coupé en deux. Les différences de luminosité s'effacent progressivement.
+- **Des vidéos plus nettes.** PanoCraft choisit d'abord les images enregistrées en entier dans la vidéo : elles contiennent jusqu'à deux fois plus de détails que les autres.
+- **L'horizon de la mer reste droit et continu**, même face au soleil.
+- **Photos sans focale enregistrée** (drones, captures, photos reçues par messagerie) : l'angle de vue est retrouvé, l'horizon n'ondule plus et un tour complet se referme.
+- **Couleurs des photos plus fidèles**, avec correction des coins sombres.
+- **Export plus rapide** : la fusion finale d'une sphère de 50 millions de pixels passe d'une minute et demie à une dizaine de secondes sur notre machine d'essai.
+- L'aperçu et le fichier exporté sont assemblés exactement de la même façon.
+
+### Corrections
+
+- **Photos en noir et blanc** : elles s'assemblent, au lieu de s'arrêter sur une erreur.
+- **Un petit trou au zénith ou au nadir** d'une sphère est complété automatiquement.
+- Une photo recadrée parmi les autres ne déforme plus le panorama.
+
 ## [0.5.1] - 2026-12-22
 
 Une correction pour les mises à jour sur Windows. Rien ne change sur Android.

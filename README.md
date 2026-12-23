@@ -55,14 +55,17 @@ src-tauri/     Application Tauri 2 (commandes, événements de progression)
 crates/panocore/  Cœur Rust, testable sans interface ─┘
    pto.rs        lecture/écriture des projets Hugin (.pto)
    engine.rs     découverte et exécution des outils (annulation, sans fenêtre console)
-   align.rs      pto_gen → cpfind → cpclean → linefind → autooptimiser → pano_modify
+   align.rs      pto_gen → cpfind → cpclean → placement → accord → pano_modify
+   place.rs      placement des photos, recherche de l'angle de vue
+   refine.rs     accord au pixel près : objectif, capteur, parallaxe
                  (2e passe « prealigned » pour les vidéos : bouclage 360°, rangées)
    video.rs      ffmpeg, netteté, sélection par couverture de la sphère, extraction
    motion.rs     suivi de la rotation 3D de la caméra, mesure du champ de vision
    rot.rs        rotations 3D, conventions de Hugin, mise à niveau de l'horizon
    telemetry.rs  orientation de la nacelle enregistrée dans les vidéos DJI
    exposure.rs   harmonisation des couleurs entre les images d'une vidéo
-   render.rs     nona + enblend (export)
+   render.rs     nona + fusion (enblend en secours)
+   merge.rs      coutures (cut.rs) et fondu multi-échelle
    mend.rs       réparation des trous laissés par enblend
    sphere.rs     panorama fusionné gardé en sphère : changements de vue rapides
    file.rs       projets .panocraft (archive ZIP)
@@ -128,7 +131,7 @@ Vos images ne quittent jamais l'appareil. PanoCraft ne contacte Internet qu'au d
 
 ## Limites connues
 
-- **Parallaxe :** des sujets proches, photographiés en déplaçant l'appareil, laissent des fantômes. C'est inhérent à l'assemblage par rotation.
+- **Parallaxe :** les petits décalages sont corrigés, mais un sujet à moins d'un mètre ou deux, photographié en déplaçant l'appareil, peut garder une cassure. Aucune photo ne le montre du même endroit.
 - **Vidéo :** la qualité dépend de la source. Le *rolling shutter*, le flou de bougé et la compression réduisent la netteté. Les vidéos HDR (HLG/Dolby Vision) sont converties sans mappage de tons, donc avec des couleurs ternes.
 - **Formats :** sur Windows, le HEIC/HEIF n'est pas encore lu (exportez en JPEG). Sur Android, il l'est. Le RAW n'est lu nulle part.
 - **Ciel sans nuage :** sans orientation enregistrée par l'appareil, les images qui ne montrent que du ciel bleu sont laissées de côté. Le haut du panorama reste alors vide ; le remplissage peut le compléter.
