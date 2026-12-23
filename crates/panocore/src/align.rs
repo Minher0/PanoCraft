@@ -269,8 +269,7 @@ fn run_cpfind_among(engine: &Engine, dir: &Path, extra: &[String], input: &str, 
 const ASSUMED: f64 = 50.0;
 
 /// Places the photos of p3.pto (see [`crate::place`]), looks for the matches
-/// that the first search had no reason to look for, then evens out the
-/// exposures: p4.pto. False when the matches do not allow it.
+/// that the first search had no reason to look for: p4.pto. False when the matches do not allow it.
 fn place_photos(engine: &Engine, dir: &Path, known: bool, opts: &AlignOptions, ctx: &JobCtx) -> Result<bool> {
     ctx.report("align", "Alignement des images…", 0.0);
     let mut pto = Pto::load(&dir.join("p3.pto"))?;
@@ -306,8 +305,7 @@ fn place_photos(engine: &Engine, dir: &Path, known: bool, opts: &AlignOptions, c
         crate::place::place(&mut pto, &group, known);
     }
     pto.save(&dir.join("p3p.pto"))?;
-    ctx.report("align", "Harmonisation des couleurs…", 0.5);
-    engine.run("autooptimiser", &args(&["-m", "-o", "p4.pto", "p3p.pto"]), dir, ctx, &mut |_| {})?;
+    pto.save(&dir.join("p4.pto"))?;
     Ok(true)
 }
 
@@ -570,7 +568,7 @@ pub fn align(engine: &Engine, dir: &Path, images: &[PathBuf], opts: &AlignOption
         ctx.report("align", "Harmonisation des couleurs…", 0.96);
         let mut in_place = pto.connected_groups().into_iter().next().unwrap_or_default();
         in_place.extend(placed.iter().copied().filter(|i| !in_place.contains(i)).collect::<Vec<_>>());
-        crate::exposure::balance(&mut pto, images, &in_place, opts.lens == LensType::Fisheye)?;
+        crate::exposure::balance(&mut pto, images, &in_place, opts.lens == LensType::Fisheye, false)?;
         // video frames are upright: level from them (works for spheres too, and
         // never turns the panorama upside down)
         match initial.filter(|_| opts.recorded) {
@@ -582,6 +580,9 @@ pub fn align(engine: &Engine, dir: &Path, images: &[PathBuf], opts: &AlignOption
     } else {
         let mut pto = Pto::load(&dir.join(&last))?;
         level_photos(&mut pto, &Pto::load(&dir.join("p0.pto"))?);
+        ctx.report("align", "Harmonisation des couleurs…", 0.96);
+        let main = pto.connected_groups().into_iter().next().unwrap_or_default();
+        crate::exposure::balance(&mut pto, images, &main, opts.lens == LensType::Fisheye, true)?;
         pto.save(&dir.join("levelled.pto"))?;
         engine.run("pano_modify", &args(&["--center", "--fov=AUTO", "--canvas=AUTO", "-o", "p8.pto", "levelled.pto"]), dir, ctx, &mut |_| {})?;
     }

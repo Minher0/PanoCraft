@@ -72,7 +72,15 @@ impl Sphere {
         let (width, height) = ((x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32);
         let n = layers.len();
         let bctx = ctx.sub(0.7, 1.0);
-        let img = blend::blend_region(&layers, (x0, y0, width, height), wrap, &|k| bctx.count("blend", "Fusion des images…", k, n, "images"))?;
+        // the same way as for the export: what is shown is what will be saved
+        let img = match crate::merge::merge(&layers, CropLrtb { left: x0, right: x1, top: y0, bottom: y1 }, wrap, &bctx) {
+            Ok(mut img) => {
+                render::small_holes(&mut img, wrap && (y0, y1) == (0, fh), wrap, ctx)?;
+                img.into_rgba8()
+            }
+            Err(e) if crate::job::is_cancelled(&e) => return Err(e),
+            Err(_) => blend::blend_region(&layers, (x0, y0, width, height), wrap, &|k| bctx.count("blend", "Fusion des images…", k, n, "images"))?,
+        };
         for l in layers {
             let _ = std::fs::remove_file(l);
         }

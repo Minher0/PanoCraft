@@ -63,7 +63,8 @@ pub fn render(engine: &Engine, job: &RenderJob, ctx: &JobCtx) -> Result<Canvas> 
         // (what follows is the way out should this one fail)
         match crate::merge::merge(&layers, crop, job.wrap, &ctx.sub(w_project, 1.0)) {
             Ok(mut img) => {
-                small_holes(&mut img, &pto, job.wrap, ctx)?;
+                let sphere = job.wrap && pto.projection() == crate::align::proj::EQUIRECTANGULAR && ch * 2 + 2 >= cw;
+                small_holes(&mut img, sphere, job.wrap, ctx)?;
                 for l in &layers {
                     let _ = std::fs::remove_file(l);
                 }
@@ -139,9 +140,8 @@ const SMALL: f64 = 0.0006;
 /// A pinhole in the middle of the panorama (straight up, where a drone cannot
 /// look) is worse than a guess: it is completed from what surrounds it. The
 /// outside, and real holes, are left to the user.
-fn small_holes(img: &mut image::DynamicImage, pto: &Pto, wrap: bool, ctx: &JobCtx) -> Result<()> {
+pub(crate) fn small_holes(img: &mut image::DynamicImage, sphere: bool, wrap: bool, ctx: &JobCtx) -> Result<()> {
     let (w, h) = (img.width() as usize, img.height() as usize);
-    let sphere = wrap && pto.projection() == crate::align::proj::EQUIRECTANGULAR && h * 2 + 2 >= w;
     let empty: Vec<bool> = match img {
         image::DynamicImage::ImageRgba8(i) => i.as_raw().chunks_exact(4).map(|p| p[3] < 128).collect(),
         image::DynamicImage::ImageRgba16(i) => i.as_raw().chunks_exact(4).map(|p| p[3] < 1 << 15).collect(),

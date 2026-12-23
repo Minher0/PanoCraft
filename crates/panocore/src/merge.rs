@@ -993,8 +993,9 @@ pub fn merge(files: &[PathBuf], crop: CropLrtb, wrap: bool, ctx: &JobCtx) -> Res
     })
 }
 
-/// How many pictures can be open at the same time in the memory left.
-fn threads(files: &[PathBuf], bytes: f64) -> usize {
+/// How many pictures can be open at the same time in the memory left, at so many
+/// bytes a pixel.
+pub(crate) fn threads(files: &[PathBuf], bytes: f64) -> usize {
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
     let largest = files.iter().filter_map(|f| image::image_dimensions(f).ok()).map(|(w, h)| w as f64 * h as f64).fold(1e6, f64::max);
     // (a tile takes some 60 MB)

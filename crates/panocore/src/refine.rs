@@ -68,6 +68,29 @@ impl Lens {
         self.w / 2.0 / if self.fisheye { half } else { half.tan() }
     }
 
+    /// The perfect lens of the same focal length, on a picture just large enough
+    /// for all that this one shows. (Hugin's distortion is a polynomial: far
+    /// from the centre it comes back on itself, and pictures show again as
+    /// ghosts where they have no business. A straight picture has none.)
+    fn perfect(&self) -> Lens {
+        let f = self.focal();
+        let plain = Lens { p: [self.p[0], 0.0, 0.0, 0.0, 0.0, 0.0], ..*self };
+        let (mut x, mut y) = (0f64, 0f64);
+        for k in 0..=40 {
+            let t = k as f64 / 40.0;
+            for q in [[t * self.w, 0.0], [t * self.w, self.h], [0.0, t * self.h], [self.w, t * self.h]] {
+                if let Some(p) = plain.project(self.unproject(q)) {
+                    x = x.max((p[0] - self.w / 2.0).abs());
+                    y = y.max((p[1] - self.h / 2.0).abs());
+                }
+            }
+        }
+        let size = |half: f64, was: f64| if (2.0 * half - was).abs() < 1.0 { was } else { (half.min(0.7 * was).ceil() * 2.0).max(16.0) };
+        let (w, h) = (size(x, self.w), size(y, self.h));
+        let half = w / 2.0 / f;
+        Lens { fisheye: self.fisheye, w, h, p: [2.0 * if self.fisheye { half } else { half.atan() }.to_degrees(), 0.0, 0.0, 0.0, 0.0, 0.0] }
+    }
+
     fn stretch(&self, r: f64) -> f64 {
         let [_, a, b, c, ..] = self.p;
         ((a * r + b) * r + c) * r + 1.0 - a - b - c
@@ -1092,8 +1115,8 @@ struct Field {
 const STEP: usize = 16;
 
 impl Field {
-    fn of(model: &Model, i: usize) -> Field {
-        let l = &model.lenses[model.lens[i]];
+    /// `l`: the lens the straightened picture will seem to have been taken with.
+    fn of(model: &Model, i: usize, l: &Lens) -> Field {
         let (nx, ny) = (l.w as usize / STEP + 2, l.h as usize / STEP + 2);
         let d = (0..nx * ny)
             .into_par_iter()
@@ -1111,37 +1134,48 @@ impl Field {
         self.d.iter().map(|d| d[0].hypot(d[1])).fold(0.0, f32::max)
     }
 
-    /// What would come from outside of the original, as polygons along the
-    /// sides: left out of the panorama.
-    fn outside(&self, w: usize, h: usize) -> Vec<Vec<[f32; 2]>> {
-        let (fw, fh) = (w as f32, h as f32);
+    /// What would come from outside of the original (`w`×`h`), as polygons along
+    /// the sides of the straightened picture (`ow`×`oh`): left out of the panorama.
+    fn outside(&self, (w, h): (usize, usize), (ow, oh): (usize, usize)) -> Vec<Vec<[f32; 2]>> {
         let mut out = Vec::new();
         for side in 0..4 {
-            let across = side < 2;
-            // the side goes along `n` nodes; on each, how deep it is missing
-            let n = if across { self.ny } else { self.nx };
-            let end = if across { fh } else { fw };
-            let deep: Vec<f32> = (0..n)
-                .map(|k| match side {
-                    0 => -self.d[k * self.nx][0],
-                    1 => self.d[k * self.nx + (w / STEP).min(self.nx - 1)][0],
-                    2 => -self.d[k][1],
-                    _ => self.d[(h / STEP).min(self.ny - 1) * self.nx + k][1],
-                })
-                .collect();
+            // along the side, how deep it is missing: where the position in the
+            // original comes back inside
+            let (axis, n, m) = if side < 2 { (0, self.ny, self.nx) } else { (1, self.nx, self.ny) };
+            let (size, whole) = if axis == 0 { (w as f32, ow as f32) } else { (h as f32, oh as f32) };
+            let end = if axis == 0 { oh } else { ow } as f32;
+            let missing = |k: usize| -> f32 {
+                // distance to the side of the original, positive outside, from
+                // the side of the picture inwards
+                let at = |j: usize| -> (f32, f32) {
+                    let o = if axis == 0 { k * self.nx + j } else { j * self.nx + k };
+                    let p = (j * STEP) as f32;
+                    let q = p + self.d[o][axis];
+                    if side % 2 == 0 { (p, -q) } else { (whole - p, q - size) }
+                };
+                let steps: Vec<(f32, f32)> = if side % 2 == 0 { (0..m).map(at).collect() } else { (0..m).rev().map(at).collect() };
+                let mut deep = 0f32;
+                for v in steps.windows(2) {
+                    let ((p0, o0), (p1, o1)) = (v[0], v[1]);
+                    if o0 <= 0.0 && p0 >= 0.0 {
+                        break;
+                    }
+                    deep = if o1 > 0.0 { p1 } else { p0 + (p1 - p0) * o0.max(0.0) / (o0.max(0.0) - o1).max(1e-6) };
+                }
+                deep.max(0.0)
+            };
+            let deep: Vec<f32> = (0..n).map(missing).collect();
             if deep.iter().all(|&v| v < 0.4) {
                 continue;
             }
             let place = |along: f32, v: f32| match side {
                 0 => [v, along],
-                1 => [fw - v, along],
+                1 => [whole - v, along],
                 2 => [along, v],
-                _ => [along, fh - v],
+                _ => [along, whole - v],
             };
-            const EVERY: usize = 4;
             let mut p = vec![place(-4.0, -4.0)];
-            for k in (0..n + EVERY).step_by(EVERY) {
-                let v = (k.saturating_sub(EVERY)..=(k + EVERY).min(n - 1)).map(|j| deep[j.min(n - 1)]).fold(0.0, f32::max);
+            for (k, &v) in deep.iter().enumerate() {
                 let along = ((k * STEP) as f32).min(end + 4.0);
                 p.push(place(if k == 0 { -4.0 } else { along }, if v > 0.0 { v + 0.5 } else { -1.0 }));
             }
@@ -1180,10 +1214,10 @@ fn lanczos() -> Vec<[f32; 6]> {
 }
 
 /// `src` (3 values for each pixel) taken along `field`.
-fn resample<T: Copy + Send + Sync + Default>(src: &[T], w: usize, h: usize, field: &Field, get: impl Fn(T) -> f32 + Sync, put: impl Fn(f32) -> T + Sync) -> Vec<T> {
+fn resample<T: Copy + Send + Sync + Default>(src: &[T], (w, h): (usize, usize), (ow, oh): (usize, usize), field: &Field, get: impl Fn(T) -> f32 + Sync, put: impl Fn(f32) -> T + Sync) -> Vec<T> {
     let table = lanczos();
-    let mut out = vec![T::default(); w * h * 3];
-    out.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
+    let mut out = vec![T::default(); ow * oh * 3];
+    out.par_chunks_mut(ow * 3).enumerate().for_each(|(y, row)| {
         for (x, o) in row.chunks_exact_mut(3).enumerate() {
             let d = field.at(x, y);
             let (u, v) = (x as f32 + d[0], y as f32 + d[1]);
@@ -1224,27 +1258,32 @@ fn resample<T: Copy + Send + Sync + Default>(src: &[T], w: usize, h: usize, fiel
 
 /// Writes the straightened copy of a picture; nothing lost but what JPEG at its
 /// best loses, and nothing at all for the other formats.
-fn straighten(from: &Path, to: &Path, field: &Field) -> Result<PathBuf> {
+fn straighten(from: &Path, to: &Path, field: &Field, (ow, oh): (u32, u32)) -> Result<PathBuf> {
     use image::codecs::{jpeg::JpegEncoder, tiff::TiffEncoder};
     use image::{ImageDecoder, ImageEncoder};
     let mut decoder = image::ImageReader::open(from)?.with_guessed_format()?.into_decoder()?;
     let icc = decoder.icc_profile().ok().flatten();
+    // (the focal length, should the picture be assembled again)
+    let exif = decoder.exif_metadata().ok().flatten();
     let img = image::DynamicImage::from_decoder(decoder).with_context(|| format!("lecture de {}", from.display()))?;
     let (w, h) = img.dimensions();
     let deep = matches!(img.color(), image::ColorType::Rgb16 | image::ColorType::Rgba16 | image::ColorType::L16 | image::ColorType::La16);
     let to = to.with_extension(if deep { "tif" } else { "jpg" });
     let mut file = std::io::BufWriter::new(std::fs::File::create(&to)?);
     if deep {
-        let px = resample(img.to_rgb16().as_raw(), w as usize, h as usize, field, |v: u16| v as f32, |v| v.round().clamp(0.0, 65535.0) as u16);
+        let px = resample(img.to_rgb16().as_raw(), (w as usize, h as usize), (ow as usize, oh as usize), field, |v: u16| v as f32, |v| v.round().clamp(0.0, 65535.0) as u16);
         let bytes: Vec<u8> = px.iter().flat_map(|v| v.to_ne_bytes()).collect();
-        TiffEncoder::new(file).write_image(&bytes, w, h, image::ExtendedColorType::Rgb16)?;
+        TiffEncoder::new(file).write_image(&bytes, ow, oh, image::ExtendedColorType::Rgb16)?;
     } else {
-        let px = resample(img.to_rgb8().as_raw(), w as usize, h as usize, field, |v: u8| v as f32, |v| v.round().clamp(0.0, 255.0) as u8);
+        let px = resample(img.to_rgb8().as_raw(), (w as usize, h as usize), (ow as usize, oh as usize), field, |v: u8| v as f32, |v| v.round().clamp(0.0, 255.0) as u8);
         let mut e = JpegEncoder::new_with_quality(&mut file, 98);
         if let Some(icc) = icc {
             let _ = e.set_icc_profile(icc);
         }
-        e.write_image(&px, w, h, image::ExtendedColorType::Rgb8)?;
+        if let Some(exif) = exif {
+            let _ = e.set_exif_metadata(exif);
+        }
+        e.write_image(&px, ow, oh, image::ExtendedColorType::Rgb8)?;
     }
     Ok(to)
 }
@@ -1344,16 +1383,24 @@ pub fn refine(pto: &mut Pto, images: &[PathBuf], used: &[usize], turning: Option
 
     // --- the pictures, in grey
     let done = std::sync::atomic::AtomicUsize::new(0);
-    let looked: Vec<(Grey, bool)> = images
-        .par_iter()
-        .map(|p| {
-            ctx.check()?;
-            let g = grey(p)?;
-            ctx.sub(0.0, 0.2).count("align", LABEL, done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, n, "images");
-            Ok(g)
-        })
-        .collect::<Result<_>>()?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(crate::merge::threads(images, 8.0)).build()?;
+    let looked: Vec<(Grey, bool)> = pool.install(|| {
+        images
+            .par_iter()
+            .map(|p| {
+                ctx.check()?;
+                let g = grey(p)?;
+                ctx.sub(0.0, 0.2).count("align", LABEL, done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, n, "images");
+                Ok(g)
+            })
+            .collect::<Result<_>>()
+    })?;
     let used: Vec<usize> = used.iter().copied().filter(|&i| i < n && !looked[i].1).collect();
+    for i in (0..n).filter(|&i| looked[i].1) {
+        // left as it is, with its lens
+        model.lenses.push(model.lenses[model.lens[i]]);
+        model.lens[i] = model.lenses.len() - 1;
+    }
     let fine: Vec<Grey> = looked.into_iter().map(|g| g.0).collect();
     let coarse: Vec<Grey> = fine.iter().map(Grey::half).collect();
     // pixels per radian: of the original pictures, of the reduced ones
@@ -1392,105 +1439,124 @@ pub fn refine(pto: &mut Pto, images: &[PathBuf], used: &[usize], turning: Option
         let text: Vec<String> = by.into_iter().map(|(k, mut v)| { v.sort_by(f64::total_cmp); format!("{k}: {} à {:.1}/{:.1}", v.len(), v[v.len() / 2], v[v.len() - 1]) }).collect();
         eprintln!("  {i} {what} : {}", text.join(", "));
     };
-    // --- lens, sensor, orientations
-    let first = consistent(measure(&model, rough, &used, step(rough_scale) * 0.7, rough_scale, 0.0, full, ctx), &model, full);
-    ctx.check()?;
-    // too little in common to conclude anything
-    if first.len() < 12 * used.len().max(4) {
-        return Ok((report, none));
-    }
-    report.before = quantiles(&first);
-    if hugin.lenses.iter().all(sane) {
-        report.before = quantiles(&consistent(measure(&hugin, rough, &used, step(rough_scale) * 0.7, rough_scale, 0.0, full, ctx), &hugin, full));
-    }
-    tell("premières mesures", first.len());
-    follow("d'abord", &first);
-    let original = model.clone();
-    ctx.report("align", LABEL, 0.3);
-    fit(&mut model, &first, &used, false, false, false, full);
-    fit(&mut model, &first, &used, true, turns, false, full);
-    let second = consistent(measure(&model, &fine, &used, step(scale), scale, 1.0, full, ctx), &model, full);
-    ctx.check()?;
-    ctx.report("align", LABEL, 0.45);
-    tell("deuxièmes mesures", second.len());
-    if second.len() >= 12 * used.len().max(4) {
-        fit(&mut model, &second, &used, true, turns, false, full);
-    }
-    let mut last = consistent(measure(&model, &fine, &used, step(scale), scale, 2.0, full, ctx), &model, full);
-    ctx.check()?;
-    report.fitted = quantiles(&last);
-    tell("troisièmes mesures", last.len());
-    follow("ajusté", &last);
-    // the measures are not the same ones: a fit that is no better is not kept
-    if report.fitted.0 > report.before.0 * 0.98 && report.fitted.1 > report.before.1 * 0.98 {
+    'agree: {
+        // --- lens, sensor, orientations
+        let first = consistent(measure(&model, rough, &used, step(rough_scale) * 0.7, rough_scale, 0.0, full, ctx), &model, full);
+        ctx.check()?;
+        // too little in common to conclude anything
+        if first.len() < 12 * used.len().max(4) {
+            break 'agree;
+        }
+        report.before = quantiles(&first);
         if hugin.lenses.iter().all(sane) {
-            model = hugin;
-            last = consistent(measure(&model, &fine, &used, step(scale), scale, 2.0, full, ctx), &model, full);
-        } else {
-            model = original;
-            last = first;
+            report.before = quantiles(&consistent(measure(&hugin, rough, &used, step(rough_scale) * 0.7, rough_scale, 0.0, full, ctx), &hugin, full));
         }
-    }
-    report.readout_ms = model.readout * 1000.0;
+        tell("premières mesures", first.len());
+        follow("d'abord", &first);
+        let original = model.clone();
+        ctx.report("align", LABEL, 0.3);
+        fit(&mut model, &first, &used, false, false, false, full);
+        fit(&mut model, &first, &used, true, turns, false, full);
+        let second = consistent(measure(&model, &fine, &used, step(scale), scale, 1.0, full, ctx), &model, full);
+        ctx.check()?;
+        ctx.report("align", LABEL, 0.45);
+        tell("deuxièmes mesures", second.len());
+        if second.len() >= 12 * used.len().max(4) {
+            fit(&mut model, &second, &used, true, turns, false, full);
+        }
+        let mut last = consistent(measure(&model, &fine, &used, step(scale), scale, 2.0, full, ctx), &model, full);
+        ctx.check()?;
+        report.fitted = quantiles(&last);
+        tell("troisièmes mesures", last.len());
+        follow("ajusté", &last);
+        // the measures are not the same ones: a fit that is no better is not kept
+        if report.fitted.0 > report.before.0 * 0.98 && report.fitted.1 > report.before.1 * 0.98 {
+            if hugin.lenses.iter().all(sane) {
+                model = hugin;
+                last = consistent(measure(&model, &fine, &used, step(scale), scale, 2.0, full, ctx), &model, full);
+            } else {
+                model = original;
+                last = first;
+            }
+        }
+        report.readout_ms = model.readout * 1000.0;
 
-    // --- what no lens and no orientation explains
-    ctx.report("align", LABEL, 0.55);
-    {
-        // pairs only seen agreeing from further away
-        let mut close: std::collections::HashMap<(usize, usize), usize> = Default::default();
-        last.iter().for_each(|o| *close.entry((o.a.min(o.b), o.a.max(o.b))).or_default() += 1);
-        let wide = consistent(measure(&model, rough, &used, step(rough_scale) * 0.7, rough_scale, 0.5, full, ctx), &model, full);
-        follow("de loin", &wide);
-        last.extend(wide.into_iter().filter(|o| close.get(&(o.a.min(o.b), o.a.max(o.b))).copied().unwrap_or(0) < 5));
-        ctx.check()?;
-    }
-    let mut turn = 2;
-    loop {
-        turn += 1;
-        elastic(&mut model, &last, full);
-        tell("élastique", last.len());
-        ctx.check()?;
-        let next = consistent(measure(&model, &fine, &used, step(scale) * 0.8, scale, turn as f64, full, ctx), &Model { ..model.clone() }, full);
-        ctx.check()?;
-        report.after = quantiles(&next);
-        tell("mesures", next.len());
-        follow("ensuite", &next);
-        ctx.report("align", LABEL, 0.55 + 0.035 * (turn - 2) as f32);
-        // pictures still apart somewhere (what is far off comes back by steps)
-        let mut pairs: std::collections::HashMap<(usize, usize), Vec<f64>> = Default::default();
-        next.iter().for_each(|o| pairs.entry((o.a.min(o.b), o.a.max(o.b))).or_default().push(o.off));
-        let apart = pairs.into_values().filter(|v| v.len() >= 4).any(|mut v| {
-            v.sort_by(f64::total_cmp);
-            v[v.len() / 2] > 2.0 * full / scale
-        });
-        // the last measure only judges
-        if turn == 8 || (turn >= 5 && !apart) {
-            break;
+        // --- what no lens and no orientation explains
+        ctx.report("align", LABEL, 0.55);
+        {
+            // pairs only seen agreeing from further away
+            let mut close: std::collections::HashMap<(usize, usize), usize> = Default::default();
+            last.iter().for_each(|o| *close.entry((o.a.min(o.b), o.a.max(o.b))).or_default() += 1);
+            let wide = consistent(measure(&model, rough, &used, step(rough_scale) * 0.7, rough_scale, 0.5, full, ctx), &model, full);
+            follow("de loin", &wide);
+            last.extend(wide.into_iter().filter(|o| close.get(&(o.a.min(o.b), o.a.max(o.b))).copied().unwrap_or(0) < 5));
+            ctx.check()?;
         }
-        last.extend(next);
+        let mut turn = 2;
+        loop {
+            turn += 1;
+            elastic(&mut model, &last, full);
+            tell("élastique", last.len());
+            ctx.check()?;
+            let next = consistent(measure(&model, &fine, &used, step(scale) * 0.8, scale, turn as f64, full, ctx), &Model { ..model.clone() }, full);
+            ctx.check()?;
+            report.after = quantiles(&next);
+            tell("mesures", next.len());
+            follow("ensuite", &next);
+            ctx.report("align", LABEL, 0.55 + 0.035 * (turn - 2) as f32);
+            // pictures still apart somewhere (what is far off comes back by steps)
+            let mut pairs: std::collections::HashMap<(usize, usize), Vec<f64>> = Default::default();
+            next.iter().for_each(|o| pairs.entry((o.a.min(o.b), o.a.max(o.b))).or_default().push(o.off));
+            let apart = pairs.into_values().filter(|v| v.len() >= 4).any(|mut v| {
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2] > 2.0 * full / scale
+            });
+            // the last measure only judges
+            if turn == 8 || (turn >= 5 && !apart) {
+                break;
+            }
+            last.extend(next);
+        }
+
     }
 
     // --- the pictures, straightened
     let count = std::sync::atomic::AtomicUsize::new(0);
     let mut paths = none;
     let mut outside: Vec<Vec<Vec<[f32; 2]>>> = vec![vec![]; n];
+    let straight: Vec<Lens> = model.lenses.iter().map(Lens::perfect).collect();
+    // (all the pictures of a lens, or none: they share it)
+    let needed: Vec<bool> = (0..model.lenses.len())
+        .map(|k| {
+            let l = &straight[k];
+            used.iter().filter(|&&i| model.lens[i] == k).any(|&i| (l.w, l.h) != (model.lenses[k].w, model.lenses[k].h) || Field::of(&model, i, l).largest() > 0.5)
+        })
+        .collect();
     for (k, &i) in used.iter().enumerate() {
         ctx.check()?;
-        let field = Field::of(&model, i);
-        if field.largest() > 0.5 {
+        let (was, l) = (&model.lenses[model.lens[i]], &straight[model.lens[i]]);
+        if needed[model.lens[i]] {
+            let field = Field::of(&model, i, l);
             let name = images[i].file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| format!("{i:04}"));
-            let l = &model.lenses[model.lens[i]];
-            outside[i] = field.outside(l.w as usize, l.h as usize);
-            paths[i] = Some(straighten(&images[i], &dir.join(format!("{name}_r")), &field)?);
+            outside[i] = field.outside((was.w as usize, was.h as usize), (l.w as usize, l.h as usize));
+            paths[i] = Some(straighten(&images[i], &dir.join(format!("{name}_r")), &field, (l.w as u32, l.h as u32))?);
             count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         ctx.sub(0.76, 1.0).count("align", "Redressement des images…", k + 1, used.len(), "images");
+    }
+    // the project now holds straight pictures
+    let seen: Vec<bool> = (0..model.lenses.len()).map(|k| used.iter().any(|&i| model.lens[i] == k)).collect();
+    for k in (0..model.lenses.len()).filter(|&k| seen[k]) {
+        model.lenses[k] = if needed[k] { straight[k] } else { Lens { p: [model.lenses[k].p[0], 0.0, 0.0, 0.0, 0.0, 0.0], ..model.lenses[k] } };
     }
     report.changed = count.into_inner();
     write(pto, &model);
     for (i, img) in pto.images_mut().into_iter().enumerate() {
         if let Some(p) = &paths[i] {
             img.set_str("n", &p.to_string_lossy());
+            let l = &model.lenses[model.lens[i]];
+            img.set("w", (l.w as u32).to_string());
+            img.set("h", (l.h as u32).to_string());
         }
     }
     for (i, polygons) in outside.iter().enumerate() {
@@ -1586,7 +1652,13 @@ mod tests {
         let s = shoot("lens", camera([70.0, -0.01, -0.06, 0.05, 3.0, -2.0], ring(12)), |_, _| [0.0; 3]);
         let (r, pto, paths) = run(&s, 71.5, None);
         assert!(r.before.0 > 1.0 && r.fitted.0 < 0.3 && r.after.1 < 0.6, "{r:?}");
-        assert!((pto.image_f64(5, "v").unwrap() - 70.0).abs() < 0.6);
+        // nothing left of the distortion, the same focal length
+        let get = |k: &str| pto.image_f64(5, k).unwrap();
+        assert!(["a", "b", "c", "d", "e"].iter().all(|k| get(k) == 0.0));
+        let focal = pto.image_size(5).unwrap().0 as f64 / 2.0 / (get("v").to_radians() / 2.0).tan();
+        assert!((focal / s.truth.lenses[0].focal() - 1.0).abs() < 0.01, "{focal}");
+        let f = image::open(paths[5].as_ref().unwrap()).unwrap();
+        assert_eq!((f.width(), f.height()), pto.image_size(5).unwrap());
         // straightened pictures are what the project says they are
         assert!(paths.iter().flatten().count() == r.changed);
         std::fs::remove_dir_all(&s.dir).unwrap();

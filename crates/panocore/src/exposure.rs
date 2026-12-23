@@ -48,7 +48,10 @@ fn small(path: &PathBuf) -> Result<Small> {
 /// Sets the exposure and white balance of each image of `pto` (already in
 /// place) so that they agree where they overlap. `placed`: images whose
 /// position is known; the others are left alone.
-pub fn balance(pto: &mut Pto, images: &[PathBuf], placed: &[usize], fisheye: bool) -> Result<()> {
+///
+/// `dark_corners`: also measure how much the lens darkens the corners (photos;
+/// cameras correct it themselves in their videos).
+pub fn balance(pto: &mut Pto, images: &[PathBuf], placed: &[usize], fisheye: bool, dark_corners: bool) -> Result<()> {
     let n = pto.image_count();
     if n != images.len() || n < 2 {
         return Ok(());
@@ -59,7 +62,12 @@ pub fn balance(pto: &mut Pto, images: &[PathBuf], placed: &[usize], fisheye: boo
         views.push((rot::from_hugin(y, p, pto.image_f64(i, "r").unwrap_or(0.0)), v));
     }
     let pictures: Vec<Small> = images.par_iter().map(small).collect::<Result<_>>()?;
-    let gains = gains(&pictures, &views, placed, fisheye);
+    let (gains, corners) = gains(&pictures, &views, placed, fisheye, dark_corners);
+    // as nona wants it: 1 + b r² + c r⁴
+    let light = |r2: f32| 2f64.powf((corners[0] * r2 + corners[1] * r2 * r2) as f64) - 1.0;
+    let (half, edge) = (light(0.5), light(1.0));
+    let vc = 2.0 * edge - 4.0 * half;
+    let vb = edge - vc;
     if let Some(p) = pto.p_mut() {
         p.set("E", "0");
     }
@@ -73,16 +81,23 @@ pub fn balance(pto: &mut Pto, images: &[PathBuf], placed: &[usize], fisheye: boo
                 img.set(k, "0");
             }
         }
+        for (k, v) in [("Vb", vb), ("Vc", vc)] {
+            if img.link(k).is_none() {
+                img.set_f64(k, v);
+            }
+        }
     }
     Ok(())
 }
 
 /// Gain (EV) to give each picture, per colour.
-fn gains(pictures: &[Small], views: &[(M3, f64)], placed: &[usize], fisheye: bool) -> Vec<[f32; 3]> {
+/// Then the light lost at a distance from the centre: `a r² + b r⁴` EV, `r` = 1 in
+/// the corners.
+fn gains(pictures: &[Small], views: &[(M3, f64)], placed: &[usize], fisheye: bool, dark_corners: bool) -> (Vec<[f32; 3]>, [f32; 2]) {
     let n = pictures.len();
     // directions spread evenly over the sphere (golden spiral), ~2.3° apart
     const DIRS: usize = 8000;
-    let seen: Vec<Vec<(u32, [f32; 3])>> = pictures
+    let mut seen: Vec<Vec<(u32, [f32; 3], f32)>> = pictures
         .par_iter()
         .zip(views)
         .enumerate()
@@ -104,12 +119,38 @@ fn gains(pictures: &[Small], views: &[(M3, f64)], placed: &[usize], fisheye: boo
                 }
                 let p = s.px[(y as usize).min(s.h - 1) * s.w + (x as usize).min(s.w - 1)];
                 if let (Some(r), Some(g), Some(b)) = (ev(p[0]), ev(p[1]), ev(p[2])) {
-                    out.push((k as u32, [r, g, b]));
+                    let far = ((x - lens.w / 2.0).powi(2) + (y - lens.h / 2.0).powi(2)) / ((lens.w * lens.w + lens.h * lens.h) / 4.0);
+                    out.push((k as u32, [r, g, b], far as f32));
                 }
             }
             out
         })
         .collect();
+    let mut corners = [0f32; 2];
+    let mut g = even(&seen, n);
+    if dark_corners {
+        for _ in 0..3 {
+            let more = darkening(&seen, &g);
+            seen.iter_mut().flatten().for_each(|s| s.1.iter_mut().for_each(|v| *v -= more[0] * s.2 + more[1] * s.2 * s.2));
+            corners = [corners[0] + more[0], corners[1] + more[1]];
+            g = even(&seen, n);
+        }
+        // a lens darkens its corners, by two stops at the very most: anything
+        // else is the scene (a sun, a moving cloud)
+        if !(-2.0..=0.05).contains(&(corners[0] + corners[1])) || corners[0] * 0.25 + corners[1] * 0.0625 > 0.05 {
+            return gains(pictures, views, placed, fisheye, false);
+        }
+    }
+    // the picture as a whole keeps its brightness and tint
+    for c in 0..3 {
+        let mean = placed.iter().map(|&i| g[i][c]).sum::<f32>() / placed.len().max(1) as f32;
+        placed.iter().for_each(|&i| g[i][c] = (g[i][c] - mean).clamp(-3.0, 3.0));
+    }
+    (g, corners)
+}
+
+/// Gains (EV) for each picture and colour that make them agree.
+fn even(seen: &[Vec<(u32, [f32; 3], f32)>], n: usize) -> Vec<[f32; 3]> {
     // how much brighter each picture is than each other, where they overlap
     let pairs: Vec<(usize, usize, f32, [f32; 3])> = (0..n)
         .flat_map(|i| (i + 1..n).map(move |j| (i, j)))
@@ -168,12 +209,45 @@ fn gains(pictures: &[Small], views: &[(M3, f64)], placed: &[usize], fisheye: boo
             }
         }
     }
-    // the picture as a whole keeps its brightness and tint
-    for c in 0..3 {
-        let mean = placed.iter().map(|&i| g[i][c]).sum::<f32>() / placed.len().max(1) as f32;
-        placed.iter().for_each(|&i| g[i][c] = (g[i][c] - mean).clamp(-1.0, 1.0));
-    }
     g
+}
+
+/// What is left of the disagreement once the gains `g` are given, as light lost
+/// away from the centre (least squares, wild differences left out).
+fn darkening(seen: &[Vec<(u32, [f32; 3], f32)>], g: &[[f32; 3]]) -> [f32; 2] {
+    let mut at: std::collections::HashMap<u32, Vec<(f32, f32)>> = Default::default();
+    for (i, s) in seen.iter().enumerate() {
+        for (k, e, far) in s {
+            at.entry(*k).or_default().push(((0..3).map(|c| e[c] + g[i][c]).sum::<f32>() / 3.0, *far));
+        }
+    }
+    let mut pairs: Vec<(f32, [f32; 2])> = Vec::new();
+    for v in at.values() {
+        for (i, a) in v.iter().enumerate() {
+            for b in &v[i + 1..] {
+                if (a.0 - b.0).abs() < 0.8 && (a.1 - b.1).abs() > 0.1 {
+                    pairs.push((a.0 - b.0, [a.1 - b.1, a.1 * a.1 - b.1 * b.1]));
+                }
+            }
+        }
+    }
+    if pairs.len() < 200 {
+        return [0.0; 2];
+    }
+    let (mut aa, mut ab, mut bb, mut ya, mut yb) = (0f64, 0f64, 0f64, 0f64, 0f64);
+    for (y, x) in &pairs {
+        let w = 1.0 / (1.0 + (*y as f64 / 0.25).powi(2));
+        let (y, p, q) = (*y as f64, x[0] as f64, x[1] as f64);
+        aa += w * p * p;
+        ab += w * p * q;
+        bb += w * q * q;
+        ya += w * y * p;
+        yb += w * y * q;
+    }
+    let hold = 0.02 * (aa + bb);
+    let (aa, bb) = (aa + hold, bb + hold);
+    let det = aa * bb - ab * ab;
+    [((ya * bb - yb * ab) / det) as f32, ((yb * aa - ya * ab) / det) as f32]
 }
 
 #[cfg(test)]
@@ -215,11 +289,37 @@ mod tests {
                 Small { w, h, px }
             })
             .collect();
-        let g = gains(&pictures, &views, &(0..n).collect::<Vec<_>>(), false);
+        let (g, _) = gains(&pictures, &views, &(0..n).collect::<Vec<_>>(), false, false);
         let mean = truth.iter().sum::<f32>() / n as f32;
         for i in 0..n {
             assert!((g[i][1] - (truth[i] - mean)).abs() < 0.06, "{i}: {} for {}", g[i][1], truth[i] - mean);
             assert!((g[i][2] - 1.2 * (truth[i] - mean)).abs() < 0.07);
+        }
+    }
+
+    #[test]
+    fn finds_what_the_lens_darkens() {
+        let n = 12;
+        let views: Vec<(M3, f64)> = (0..n).map(|i| (rot::from_hugin(i as f64 * 30.0, if i % 2 == 0 { 9.0 } else { -9.0 }, 0.0), 70.0)).collect();
+        for loss in [0.0f32, 0.9] {
+            let pictures: Vec<Small> = (0..n)
+                .map(|i| {
+                    let (w, h) = (96usize, 72usize);
+                    let lens = Lens::new(false, 70.0, w as f64, h as f64);
+                    let back = rot::transpose(&views[i].0);
+                    let px = (0..w * h)
+                        .map(|k| {
+                            let (x, y) = ((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
+                            let d = rot::apply(&back, lens.unproject(x, y));
+                            let r2 = (((x - 48.0).powi(2) + (y - 36.0).powi(2)) / 3600.0) as f32;
+                            [value(3.5 + d[0] as f32 + 0.2 * (i % 3) as f32 - loss * (0.6 * r2 + 0.4 * r2 * r2)); 3]
+                        })
+                        .collect();
+                    Small { w, h, px }
+                })
+                .collect();
+            let (_, c) = gains(&pictures, &views, &(0..n).collect::<Vec<_>>(), false, true);
+            assert!((c[0] + c[1] + loss).abs() < 0.12, "{loss}: {c:?}");
         }
     }
 }

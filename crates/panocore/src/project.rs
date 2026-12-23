@@ -414,7 +414,8 @@ impl Project {
         let done = AtomicUsize::new(0);
         let n = self.images.len();
         let (stage, base) = if matches!(self.source, Source::Video { .. }) { ("extract", 0.95) } else { ("prepare", 0.5) };
-        self.proxies = self
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(crate::merge::threads(&self.images, 8.0)).build()?;
+        self.proxies = pool.install(|| self
             .images
             .par_iter()
             .enumerate()
@@ -425,7 +426,7 @@ impl Project {
                 ctx.sub(base, 1.0).count(stage, "Préparation des aperçus…", k, n, "images");
                 Ok(if s < 1.0 { (dst.to_string_lossy().into_owned(), s) } else { (img.to_string_lossy().into_owned(), 1.0) })
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>())?;
         ctx.check()
     }
 
@@ -482,14 +483,15 @@ impl Project {
             self.images[i] = new.clone();
         }
         let proxy_dir = self.dir.join("proxy");
-        let fresh = changed
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(crate::merge::threads(&self.images, 8.0)).build()?;
+        let fresh = pool.install(|| changed
             .par_iter()
             .map(|&i| {
                 let dst = proxy_dir.join(format!("prx_{i:04}.jpg"));
                 let s = imageops::make_proxy(&self.images[i], &dst, PROXY_EDGE)?;
                 Ok(if s < 1.0 { (dst.to_string_lossy().into_owned(), s) } else { (self.images[i].to_string_lossy().into_owned(), 1.0) })
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>())?;
         for (i, p) in changed.into_iter().zip(fresh) {
             self.proxies[i] = p;
         }
